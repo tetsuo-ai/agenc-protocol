@@ -163,8 +163,8 @@ export function quoteTransfers(job: OpenWork | HeldWork, action: WorkAction, rat
  * with every price read; the reward itself stays in the terms (0.1.21: one
  * price read between the quote and the yes refused every yes). Neither does it
  * hold it to the balances of the job's accounts, where anybody can send money:
- * `transfersAsShown` weighs what they change. A ledger's version follows its
- * balance and every other worker too. This worker's part of it is in the terms.
+ * `transfersAsShown` weighs what they change. A ledger's version covers
+ * every other worker too. This worker's part of it is in the terms.
  */
 export function workAuthorizationTerms(job: OpenWork | HeldWork, action: WorkAction): string {
   if ("specHash" in job) {

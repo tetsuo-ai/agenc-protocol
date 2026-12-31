@@ -558,7 +558,7 @@ async function jobDeposits(
       total += firstRecordRent;
       kept += firstRecordRent;
     }
-  } else if ((await chain.readAccountInfo(rateLimit)) === null) {
+  } else if ((await chain.readAccountInfo(rateLimit))?.owner !== AGENC_COORDINATION_PROGRAM_ADDRESS) {
     const once = await rent(getAuthorityRateLimitSize());
     total += once;
     kept += once;
@@ -692,8 +692,8 @@ async function tokenSend(
 ) {
   const look = () => atOnce(chain, [RENT, signer.address, ...costs.accounts]);
   const first = costs.seen ?? await look(), quoted = await costs.rent(first);
-  const total = quoted.reduce((sum, amount) => sum + amount, 0n);
-  const checkBalance = async (now: Chain, fee: bigint) => {
+  const checkBalance = async (now: Chain, fee: bigint, rents = quoted) => {
+    const total = rents.reduce((sum, amount) => sum + amount, 0n);
     if (await now.getBalance(signer.address) < total + fee)
       throw new WalletError("NOT_ENOUGH_MONEY", "Add SOL for account rent and network fees.");
   };
@@ -708,9 +708,10 @@ async function tokenSend(
   return feeQuote.run({ prices: new Map(), workSizes: new Map(), checked: new Set(), ...feeQuote.getStore() }, async () => {
     const fee = await chain.quoteFee?.(signer.address, instructions) ?? chain.transferFeeLamports;
     const now = await look(), current = await costs.rent(now);
-    if (fee <= 0n || current.length !== quoted.length || current.some((value, i) => value !== quoted[i]))
+    if (fee <= 0n || current.length !== quoted.length || current.some((value, i) => value > quoted[i]!) ||
+        (await readHireRent(now)).hex !== (await readHireRent(first)).hex)
       throw new WalletError("PRICE_CHANGED", "The account rent or fee changed. Review a new quote.");
-    await checkBalance(now, fee);
+    await checkBalance(now, fee, current);
     return chain.clientFor(signer, { expectedFee: fee }).send(instructions, options);
   });
 }
@@ -1761,7 +1762,7 @@ export async function sendDisputeTurnDown(
       async rent(look) {
         const current = await tokenLedger(look,task,account.creator);
         const rent = await disputeDeposit(look,task,true);
-        if (current.bond !== turnDown.bondLamports || rent !== bondRent)
+        if (current.bond !== turnDown.bondLamports || rent > bondRent)
           throw new WalletError("PRICE_CHANGED", "Review the updated USDC bond and SOL rent.");
         requireUsdc(readToken(await look.readRawAccount(await ata(provider.address)),provider.address), current.bond, "bond");
         return [rent];
@@ -1846,13 +1847,11 @@ export async function sendCancel(
   const { instruction, token } = await cancelInstruction(seen, buyer, task, providerAgent);
   // Both currencies pay record rent in SOL. Recheck rent and balance after
   // quoting the fee, and bind that fee to the signed transaction.
-  let most: bigint | undefined;
   const result = await tokenSend(chain, buyer, [instruction], { seen, accounts: [record], async rent(look) {
     const rent = await creatorRecordCost(look, buyer.address, undefined, token);
     if (approvedRent !== undefined && rent > BigInt(approvedRent))
       throw new WalletError("PRICE_CHANGED", "Refund costs changed. Review the new cost before cancelling.");
-    // Another cancel of this wallet can have made the record meanwhile. This one only costs less then.
-    return [most = most !== undefined && rent < most ? most : rent];
+    return [rent];
   } });
   return result.signature;
 }
@@ -2180,11 +2179,13 @@ export async function sendCreateListing(
     const [listing] = await facade.findListingPda({ providerAgent: offer.providerAgent, listingId: offer.listingId });
     const listingRent = (look: Chain) => rentReader(look)(listing).then(row =>
       facade.initializationRent(row, LISTING_ACCOUNT_SPACE, size => look.getMinimumBalanceForRentExemption(size)));
+    let missing = entry.missing;
     return (await tokenSend(chain, provider, instructions, { accounts: [listing, USDC, (await allowlist())[0], await ata(provider.address)], async rent(look) {
       const fresh = await tokenEntry(look, provider.address, offer.priceLamports, true);
-      if (fresh.rent !== entry.rent || fresh.missing !== entry.missing ||
+      if (fresh.rent > entry.rent || (fresh.missing && !missing) ||
           (offer.approvedAtaRent !== undefined && entry.rent > offer.approvedAtaRent))
         throw new WalletError("PRICE_CHANGED", "The service account rent changed. Review a new quote.");
+      missing = fresh.missing;
       return [await listingRent(look), fresh.rent];
     } }, options)).signature;
   }

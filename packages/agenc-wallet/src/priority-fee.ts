@@ -36,7 +36,7 @@ export const COMPUTE_MARGIN_PERCENT = 20;
 export const MAX_PRIORITY_FEE_LAMPORTS = 50_000n;
 const MICRO_LAMPORTS = 1_000_000n;
 const MIN_UNIT_PRICE = 1_000n;
-const MAX_UNITS = 1_400_000;
+export const MAX_UNITS = 1_400_000;
 const SIMULATION_LIFETIME = {
   blockhash: "11111111111111111111111111111111" as Blockhash,
   lastValidBlockHeight: 0n,
@@ -263,23 +263,20 @@ export async function previewBudget(
     getSetComputeUnitLimitInstruction(MAX_UNITS), getSetComputeUnitPriceInstruction(0n), ...instructions,
   ], transport, table);
   const tables = packet?.lookupTables;
-  const { budget, fee, priced, key, reused } = await estimateBudget(rpc, payer, instructions, configuredFloor, tables, balances);
+  const { budget, fee, priced, key } = await estimateBudget(rpc, payer, instructions, configuredFloor, tables, balances);
   if (!packet && !balances) return { budget, fee };
   const { tx, value } = priced ?? await probe(rpc, simulationTransaction(payer, instructions, budget, tables));
   if (value.err !== null || value.fee !== fee)
     throw new WalletError("PRICE_CHANGED", "The network fee or transaction changed. Review a new quote.");
-  if (packet && (typeof value.unitsConsumed !== "bigint" || value.unitsConsumed <= 0n ||
-      value.unitsConsumed * BigInt(100 + COMPUTE_MARGIN_PERCENT) > BigInt(budget.computeUnitLimit) * 100n))
-    throw new WalletError("NOT_AVAILABLE", "The compute margin changed. Review a new quote.");
+  // The margin is for changes in execution, such as a payment reaching an
+  // account before it is opened. Keep the priced limit and check that it fits.
+  const used = value.unitsConsumed;
+  const fits = typeof used === "bigint" && used > 0n && used <= BigInt(budget.computeUnitLimit);
+  if ((packet || key) && !fits)
+    throw new WalletError(packet ? "NOT_AVAILABLE" : "PRICE_CHANGED", "The compute limit no longer fits. Review a new quote.");
   if (key) {
-    const used = value.unitsConsumed;
-    const sameSize = typeof used === "bigint" && used > 0n && used <= BigInt(MAX_UNITS) && limitFor(used) === budget.computeUnitLimit;
-    if (reused && !sameSize)
-      throw new WalletError("PRICE_CHANGED", "The compute margin changed. Review a new quote.");
-    if (sameSize) {
-      feeQuote.getStore()?.workSizes?.set(key, budget.computeUnitLimit);
-      feeQuote.getStore()?.checked?.add(key);
-    }
+    feeQuote.getStore()?.workSizes?.set(key, budget.computeUnitLimit);
+    feeQuote.getStore()?.checked?.add(key);
   }
   return { budget, fee, preview: { tx, tables, value } };
 }
@@ -370,5 +367,5 @@ export async function estimateBudget(
     if (sizes.size >= 128) sizes.delete(sizes.keys().next().value!);
     sizes.set(key, budget.computeUnitLimit);
   }
-  return { budget, fee, priced, key, reused: false };
+  return { budget, fee, priced, key, reused: false, unitsConsumed: used };
 }

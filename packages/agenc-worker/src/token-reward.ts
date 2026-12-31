@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { getAddressEncoder, unwrapOption, type Address } from "@solana/kit";
 import {
   CLASSIC_TOKEN_PROGRAM, USDC_MINT, findClaimPda, findWorkerStatsPda,
-  facade,
+  facade, getTaskClaimSize, getAgentStatsSize,
   type Task,
 } from "@tetsuo-ai/marketplace-sdk";
 import type { WorkerContext, WorkerRuntimeConfig, WorkSimulation } from "./runtime.js";
@@ -48,8 +48,7 @@ export async function workerTerms(
   );
   const ledgerLamports = snapshot.lamports ?? await ctx.getBalance?.(book);
   // Bind all credits and slot owners, including swaps with unchanged lengths.
-  const ledgerVersion = createHash("sha256").update(Uint8Array.from(snapshot.data))
-    .update(String(ledgerLamports)).digest("hex");
+  const ledgerVersion = createHash("sha256").update(Uint8Array.from(snapshot.data)).digest("hex");
   return { ...terms, ledgerLamports, ledgerVersion };
 }
 
@@ -83,8 +82,13 @@ export async function tokenClaimCosts(
   if (!terms || terms.ledgerVersion !== expectedVersion || terms.ledgerLamports === undefined ||
       terms.ledgerLamports < 0n || !ctx.getMinimumBalanceForRentExemption)
     throw new Error("The token ledger changed. Review a new quote.");
-  const costs = await facade.tokenClaimRent(tokenRentReader(ctx), ctx.getMinimumBalanceForRentExemption,
-    terms, task, worker, account.constraintHash.some(byte => byte !== 0));
+  // Keep the full network rents separate from the shortfalls at these addresses.
+  const rents: Record<number, string> = {};
+  const costs = await facade.tokenClaimRent(tokenRentReader(ctx), async size => {
+    const rent = await ctx.getMinimumBalanceForRentExemption!(size);
+    rents[size] = String(rent);
+    return rent;
+  }, terms, task, worker, account.constraintHash.some(byte => byte !== 0));
   await checkTokenDebit(ctx, terms.mint, terms.deposit, "deposit", terms.decimals);
   if (simulation) {
     const delta = (key: Address) => BigInt(simulation.changes.find(row => row.address === key)?.delta ?? 0);
@@ -92,12 +96,18 @@ export async function tokenClaimCosts(
     const [claim] = await findClaimPda({ task, bidder: worker });
     const [record] = await findWorkerStatsPda({ worker });
     const base = BigInt(simulation.baseFee ?? fee);
-    if (base <= 0n || fee < base || delta(terms.ledger) !== costs.ledgerGrowth ||
-        delta(claim) !== costs.claimRent || delta(record) !== costs.recordRent ||
-        delta(ctx.signer.address) !== -(fee + costs.claimRent + costs.recordRent + costs.ledgerGrowth))
+    // A payment can land between the read and simulation in either order. Use the
+    // simulated rents only if they explain the entire debit, including the fee.
+    const claimRent = delta(claim), recordRent = delta(record), ledgerGrowth = delta(terms.ledger);
+    const ledgerLimit = terms.claimLedgerSize === terms.ledgerSize ? 0n : BigInt(rents[terms.claimLedgerSize]!);
+    if (base <= 0n || fee < base || claimRent < 0n || claimRent > BigInt(rents[getTaskClaimSize()]!) ||
+        recordRent < 0n || recordRent > BigInt(rents[getAgentStatsSize()]!) ||
+        ledgerGrowth < 0n || ledgerGrowth > ledgerLimit ||
+        delta(ctx.signer.address) !== -(fee + claimRent + recordRent + ledgerGrowth))
       throw new Error("The token claim costs changed. Review a new quote.");
+    return { ...costs, rents, claimRent, recordRent, ledgerGrowth };
   }
-  return costs;
+  return { ...costs, rents };
 }
 
 /** Missing or frozen destinations defer a payment. Invalid accounts cannot authorize a quote. */

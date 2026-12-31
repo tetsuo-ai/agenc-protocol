@@ -5,12 +5,14 @@ import path from "node:path";
 import { lamports, type Address } from "@solana/kit";
 import { loadState } from "@tetsuo-ai/agenc-worker";
 import {
-  facade, findAgentPda, findAgentStatsPda, findClaimPda, findCreatorCompletionBondPda, findCreatorStatsPda, findTaskJobSpecPda, findTaskValidationConfigPda,
+  facade, findCreateTaskHumanlessAuthorityRateLimitPda, getAuthorityRateLimitSize, findAgentPda, findAgentStatsPda, findClaimPda, findCreatorCompletionBondPda, findCreatorStatsPda, findTaskJobSpecPda, findTaskValidationConfigPda,
   findEscrowPda, findTaskSubmissionPda, findWorkerCompletionBondPda, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder,
-  getTaskJobSpecDecoder, lighthouse, values,
+  getTaskJobSpecDecoder, lighthouse, values, findProtocolConfigPda, findWorkerStatsPda, SURFACE_REVISION_CURRENT, SURFACE_REVISION_OFFSET,
 } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
-import type { RawAccount } from "../src/chain.js";
+import { executor, openJob, usdcOf, workingWorld } from "./standing-world.js";
+import { vmRpc } from "./startup-rpc.js";
+import { createRpcChain, type RawAccount } from "../src/chain.js";
 import { readProtocolConfig } from "../src/market.js";
 import { feeQuote } from "../src/priority-fee.js";
 import { accountsThrough, CENT, confirmDecision, eventually, ownerShown, REVIEW_ALLOWANCE, setEarnWithApproval, startWorld, type World } from "./harness.js";
@@ -344,3 +346,154 @@ it.each(["submit", "release"] as const)("still refuses a %s when the claim holds
   expect(svm.getAccount(claim)).toMatchObject({ exists: true, lamports: raw.lamports - 1n });
   expect(svm.getAccount(submission).exists).toBe(false);
 }, 60_000);
+
+async function usdcJob(options: Parameters<typeof workingWorld>[0] = {}) {
+  const started = await workingWorld(options);
+  world = started.world;
+  const { id, wallet, address } = started, { sandbox, dataDir } = world;
+  const { task } = await openJob(world, wallet, id, "USDC");
+  const [agent] = await findAgentPda({ agentId: values.hexToBytes(loadState(path.join(dataDir, "earn", id)).agentIdHex!) });
+  const [claim] = await findClaimPda({ task: task as Address, bidder: agent });
+  const [record] = await findWorkerStatsPda({ worker: agent });
+  const [book] = await facade.findTokenLedgerPda(task as Address);
+  const [submission] = await findTaskSubmissionPda({ claim });
+  return { sandbox, wallet, id, address, task, claim, record, book, submission };
+}
+
+it.each(["read", "simulation"])("takes a USDC job when a payment reaches the worker record after the %s", async first => {
+  let target: Address | undefined;
+  // Work by hand reads the record ahead. A room asks for it after simulating.
+  const { wallet, id, task, record, sandbox } = await usdcJob({
+    earn: { executor: { ...executor, byHand: first === "read" } },
+    chain: (base, sandbox) => ({
+      ...base,
+      async simulateWork(...args) {
+        const account = target;
+        if (account && first === "read") sandbox.market.svm.airdrop(account, LEAST);
+        const result = await base.simulateWork!(...args);
+        if (account && first === "simulation") sandbox.market.svm.airdrop(account, LEAST);
+        target = undefined;
+        return result;
+      },
+    }),
+  });
+  target = record;
+  const quote = await wallet.quoteWork(id, task, "claim");
+  const rent = BigInt(quote.job.recordRent.lamports);
+  expect(target).toBeUndefined();
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+  expect(await sandbox.chain.getBalance(record)).toBe(rent + (first === "read" ? LEAST : 0n));
+});
+
+it.each(["submit", "release"] as const)("keeps the USDC take and %s fees when a payment changes compute use", async action => {
+  const { sandbox, wallet, id, address, task, claim, record, book, submission } = await usdcJob();
+  const { svm } = sandbox.market;
+  const before = await usdcOf(world!, address);
+  await wallet.close();
+  // Price and sign through the app's RPC path, served in process by this same VM.
+  const [protocol] = await findProtocolConfigPda(), config = svm.getAccount(protocol);
+  if (!config.exists) throw Error("Missing protocol");
+  const bytes = Buffer.from(config.data);
+  bytes.writeUInt16LE(SURFACE_REVISION_CURRENT, SURFACE_REVISION_OFFSET);
+  svm.setAccount({ ...config, data: Uint8Array.from(bytes) });
+  const rpc = vmRpc(svm);
+  const live = world!.wallet = await world!.reopen({ chain: createRpcChain({
+    network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0,
+    transport: async ({ payload }) => {
+      const request = payload as Parameters<typeof rpc.respond>[0];
+      return { jsonrpc: "2.0", id: request.id, result: rpc.respond(request) } as never;
+    },
+  }) });
+  await eventually(async () => (await live.openWork(id, 0, task).catch(() => null))?.jobs.length);
+  for (const step of ["claim", action] as const) {
+    if (step !== "claim") await eventually(async () => (await live.openWork(id)).held?.canSubmit);
+    const quote = await live.quoteWork(id, task, step), balance = await world!.balance(address);
+    const net = BigInt(quote.balances.find(row => row.account === address)!.net.lamports);
+    // A take saves the two new rents. Submit opens the submission and keeps
+    // the claim in place. Giving back closes the claim.
+    const accounts = step === "claim" ? (action === "release" ? [claim, record, book] : []) : [claim, submission];
+    for (const key of accounts) { sandbox.market.expireBlockhash(); svm.airdrop(key, LEAST); }
+    expect(await live.decideWork(quote.id, true)).toEqual({ approved: true });
+    expect(rpc.sends.at(-1)?.fee).toBe(Number(quote.job.networkFee.lamports));
+    expect(await world!.balance(address) - balance).toBe(net + (step === "claim" ? (accounts.length ? 2n : 0n) : 1n) * LEAST);
+    expect(await usdcOf(world!, address)).toBe(step === "claim" ? before - 300_000n : before);
+  }
+});
+
+it("refuses a USDC take when the claim costs more than shown", async () => {
+  const { sandbox, wallet, id, task, claim, address } = await usdcJob();
+  const { svm } = sandbox.market;
+  svm.airdrop(claim, LEAST);
+  const quote = await wallet.quoteWork(id, task, "claim"), raw = svm.getAccount(claim);
+  if (!raw.exists) throw Error("Missing payment");
+  svm.setAccount({ ...raw, lamports: lamports(0n) });
+  const before = await usdcOf(world!, address);
+  await expect(wallet.decideWork(quote.id, true)).rejects.toThrow();
+  expect(await usdcOf(world!, address)).toBe(before);
+  expect(svm.getAccount(claim).exists).toBe(false);
+});
+
+it("takes a USDC job when the ledger balance changes between its reads", async () => {
+  let pay: (() => void) | undefined;
+  const { wallet, id, task, sandbox, book } = await usdcJob({ chain: base => ({
+    ...base,
+    async simulateWork(...args) {
+      pay?.();
+      pay = undefined;
+      return base.simulateWork!(...args);
+    },
+  }) });
+  pay = () => sandbox.market.svm.airdrop(book, LEAST);
+  const quote = await wallet.quoteWork(id, task, "claim");
+  expect(pay).toBeUndefined();
+  expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+});
+
+it.each([false, true])("guards a late give-back when a payment fills the forfeitable deposit (%s)", async fills => {
+  let sent = () => {};
+  const { wallet, sandbox, id, task, worker, claim, take } = await picking({
+    transport: base => ({ ...base, sendAndConfirm: async (tx, guard) => { sent(); return base.sendAndConfirm(tx, guard); } }),
+  });
+  await take();
+  sandbox.advanceClock(Number(values.CLAIM_RELEASE_GRACE_SECS) + 1);
+  const { svm } = sandbox.market, full = svm.getAccount(claim);
+  if (!full.exists) throw new Error("Missing claim");
+  // A prior delivery can leave the claim short of the deposit.
+  svm.setAccount({ ...full, lamports: lamports(full.lamports - 2n) });
+  const before = await sandbox.chain.getBalance(worker), quote = await wallet.quoteWork(id, task, "release");
+  let attempted = false;
+  sent = () => {
+    sent = () => {};
+    attempted = true;
+    svm.airdrop(claim, lamports(fills ? 2n : 1n));
+  };
+  if (fills) {
+    await expect(wallet.decideWork(quote.id, true)).rejects.toThrow();
+    expect(svm.getAccount(claim)).toMatchObject({ exists: true, lamports: full.lamports });
+  } else {
+    expect(await wallet.decideWork(quote.id, true)).toEqual({ approved: true });
+    expect(await sandbox.chain.getBalance(worker) - before).toBe(BigInt(quote.balances.find(row => row.account === worker)!.net.lamports) + 1n);
+  }
+  expect(attempted).toBe(true);
+}, 60_000);
+
+it("shows full posting rent for a funded SOL address and refuses a higher rent", async () => {
+  world = await startWorld();
+  const { wallet, sandbox } = world, { svm } = sandbox.market;
+  const [record] = await findCreateTaskHumanlessAuthorityRateLimitPda({ creator: wallet.mainAddress as Address });
+  const full = await sandbox.chain.getMinimumBalanceForRentExemption(getAuthorityRateLimitSize());
+  svm.airdrop(record, LEAST);
+  const post = () => wallet.quotePost({ request: "Write one line about salt.", reward: { usdCents: 50 } });
+  const { approval } = await post();
+  expect(approval!.firstRecordRent?.lamports).toBe(String(full));
+  const rent = svm.getRent();
+  rent.lamportsPerByteYear += 1n;
+  svm.setRent(rent);
+  await expect(wallet.decideApproval(approval!.id, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  expect(svm.getAccount(record)).toMatchObject({ lamports: LEAST });
+  rent.lamportsPerByteYear -= 1n;
+  svm.setRent(rent);
+  expect((await wallet.decideApproval((await post()).approval!.id, true)).status).toBe("waiting");
+  expect(svm.getAccount(record)).toMatchObject({ exists: true, lamports: full });
+  expect((await post()).approval!.firstRecordRent).toBeUndefined();
+});

@@ -3090,14 +3090,20 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
       if (!chosen && ctx.tokenClaimClient) {
         tokenClient = ctx.tokenClaimClient(authority, simulation ? tokenCosts.fee : undefined);
         recheck = async transaction => {
-          const preview = await ctx.simulateTokenClaim?.(transaction) ?? simulation;
-          if (!preview || (simulation && simulation.fee !== preview.fee))
+          // Without a second simulation, keep the checked fee and price rent from
+          // the final read. Reusing the first deltas would hide a larger debit.
+          const preview = await ctx.simulateTokenClaim?.(transaction);
+          const fee = preview ? BigInt(preview.fee) : tokenCosts.fee;
+          if (fee <= 0n || (simulation && fee > tokenCosts.fee))
             throw new Error("The token claim fee changed.");
           await checkTask();
           const fresh = await tokenClaimCosts(ctx, task, decodedTask, agent.agentPda, authorizedToken.ledgerVersion, preview);
-          if (fresh.submissionRent !== costs.submissionRent)
+          if (JSON.stringify(fresh.rents) !== JSON.stringify(costs.rents) ||
+              fresh.claimRent > costs.claimRent || fresh.recordRent > costs.recordRent || fresh.ledgerGrowth > costs.ledgerGrowth)
+            throw new Error("The token claim costs changed.");
+          if (fresh.submissionRent > costs.submissionRent)
             throw new Error("The delivery rent changed.");
-          await assertFreshClaimFunding(ctx, agent, decodedTask, undefined, { ...fresh, fee: BigInt(preview.fee) });
+          await assertFreshClaimFunding(ctx, agent, decodedTask, undefined, { ...fresh, fee });
         };
       }
     } else {

@@ -151,7 +151,7 @@ async function openTermsOrShort(ctx: WorkerContext, agent: WorkerAgent, task: Ad
     ...(room?.laysInCode && { room }),
     ...(facts.hire && { listing: facts.hire.listing }),
     modelBudgetCents: modelBudgetCents ?? null, specHash: bytesToHex(facts.spec.jobSpecHash), rent: claimRent.toString(), simulation,
-    ...(token && { ledgerGrowth: token.ledgerGrowth.toString() }),
+    ...(token && { ledgerGrowth: token.ledgerGrowth.toString(), rents: token.rents }),
     futureRent: submissionRent.toString(), recordRent: recordRent.toString(), feeReserve: claimFeeReserve(fee).toString(),
   };
 }
@@ -520,10 +520,9 @@ function releaseInstruction(ctx: WorkerContext, agent: WorkerAgent, terms: Terms
  * rent is the deposit, and a smaller surplus forfeits nothing), and the task's
  * dispute flag (set, a late release refunds the worker). The quote was
  * computed from these values. Money that reaches the claim later goes back to
- * the worker with the rest, so its balance only has to be no lower
- * (`releaseGuards` has the one exception).
+ * the worker with the rest, unless it fills a missing deposit on a late release.
  */
-export interface ReleaseState { claimLamports: string; rentTerms: string; disputeOffset: number; disputeFlag: number }
+export interface ReleaseState { claimLamports: string; forfeitAt?: string; rentTerms: string; disputeOffset: number; disputeFlag: number }
 
 function le64(value: bigint) {
   const bytes = Buffer.alloc(8);
@@ -545,14 +544,23 @@ function rentMinimum(terms: Buffer, space: number) {
   return BigInt(amount);
 }
 
+function assertLamportsBelow(claim: Address, threshold: bigint) {
+  // Lighthouse AssertAccountInfo ends with IntegerOperator. Use LessThan (3),
+  // the same strict boundary as assertClockBefore, on the lamports field.
+  const ix = lighthouse.assertLamports(claim, threshold);
+  const data = Uint8Array.from(ix.data!);
+  data[data.length - 1] = 3;
+  return { ...ix, data };
+}
+
 function releaseGuards(window: ReturnType<typeof chosenReleaseWindow> | null, state: ReleaseState | null,
-  held: { task: Address; claimAccount: Address; deposit: string }) {
+  held: { task: Address; claimAccount: Address }) {
   if (!window || !state) return [];
-  // A late release takes the deposit from a claim that holds all of it. One that holds less must not be filled up on the way.
-  const balance = window.phase === "late" && held.deposit === "0" ? lighthouse.assertLamports : lighthouse.assertLamportsAtLeast;
   return [
     window.phase === "early" ? lighthouse.assertClockBefore(window.resumeAt) : lighthouse.assertClockAtLeast(window.resumeAt),
-    balance(held.claimAccount, BigInt(state.claimLamports)),
+    lighthouse.assertLamportsAtLeast(held.claimAccount, BigInt(state.claimLamports)),
+    ...(window.phase === "late" && state.forfeitAt
+      ? [assertLamportsBelow(held.claimAccount, BigInt(state.forfeitAt))] : []),
     lighthouse.assertBytes(lighthouse.RENT, 0, Buffer.from(state.rentTerms, "hex")),
     lighthouse.assertBytes(held.task, state.disputeOffset, Buffer.from([state.disputeFlag])),
   ];
@@ -593,7 +601,9 @@ export async function heldWork(context: WorkerContext, agent: WorkerAgent, propo
     const [balance, rent, rentBytes] = await Promise.all([
       ctx.getBalance!(claimPda), ctx.getMinimumBalanceForRentExemption!(data.length), ctx.readAccount(lighthouse.RENT),
     ]);
+    let forfeitAt: string | undefined;
     if (terms.depositValue.mint === "SOL" && balance - rent < BigInt(terms.deposit)) {
+      forfeitAt = String(rent + BigInt(terms.deposit));
       terms.deposit = "0";
       terms.depositValue = money(0n, terms.depositValue.mint, terms.depositValue.decimals);
     }
@@ -603,7 +613,7 @@ export async function heldWork(context: WorkerContext, agent: WorkerAgent, propo
       // Transactions assert these Rent bytes, so the quote must use them too.
       if (rentMinimum(rentTerms, data.length) !== rent) throw new Error("The current rent settings could not be verified.");
       const encoded = getTaskEncoder().encode(read.task);
-      releaseState = { claimLamports: balance.toString(), rentTerms: rentTerms.toString("hex"),
+      releaseState = { claimLamports: balance.toString(), ...(forfeitAt && { forfeitAt }), rentTerms: rentTerms.toString("hex"),
         disputeOffset: encoded.length - 32 - 2 - 16 + 13, disputeFlag: read.task.reserved[13] ?? 0 };
     }
   }

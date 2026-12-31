@@ -111,11 +111,24 @@ it("leaves the question and the yes of a caller that does not show the line as t
   expect([await usdcOf(world.sandbox, main), await usdcOf(world.sandbox, agent.address)]).toEqual([1_000_000n, 0n]);
 }, 60_000);
 
-it.each(["the agent got some by hand", "the main balance has less now", "the main balance has enough now"])("asks again when %s after the question", async change => {
-  const late = change === "the main balance has enough now";
-  const { wallet, agent, ask, main } = await seller(late ? 100_000n : 1_000_000n);
+it.each([1n, 300_000n])("brings only the missing deposit after the agent receives %s units", async received => {
+  const { wallet, agent, ask, main } = await seller(1_000_000n);
   const quote = await ask();
-  if (change === "the agent got some by hand") await setUsdc(world.sandbox, agent.address, 300_000n);
+  const sol = await world.balance(main);
+  await setUsdc(world.sandbox, agent.address, received);
+  const fresh = await ask();
+  await wallet.setOffer(agent.id, offer, undefined, quote.quoteId);
+  expect(await usdcOf(world.sandbox, agent.address)).toBe(300_000n);
+  expect(await usdcOf(world.sandbox, main)).toBe(700_000n + received);
+  expect(sol - await world.balance(main)).toBe(BigInt(fresh.fromMain.lamports) + 5_000n);
+  expect(paid).toEqual([{ signers: 1, instructions: received === 300_000n ? 1 : 2 }]);
+});
+
+it.each(["the agent has less now", "the main balance has less now", "the main balance has enough now"])("asks again when %s after the question", async change => {
+  const late = change === "the main balance has enough now";
+  const { wallet, agent, ask, main } = await seller(late ? 100_000n : 1_000_000n, 1n);
+  const quote = await ask();
+  if (change === "the agent has less now") await setUsdc(world.sandbox, agent.address, 0n);
   else await setUsdc(world.sandbox, main, late ? 1_000_000n : 200_000n);
   const before = [await usdcOf(world.sandbox, main), await usdcOf(world.sandbox, agent.address), await world.balance(main)];
   await expect(wallet.setOffer(agent.id, offer, undefined, quote.quoteId)).rejects.toMatchObject({ code: "PRICE_CHANGED" });

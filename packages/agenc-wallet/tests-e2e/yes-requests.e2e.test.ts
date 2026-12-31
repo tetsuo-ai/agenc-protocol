@@ -426,9 +426,15 @@ it("checks a new recipient, insufficient funds and a change after the transfer q
   rounds.length = 0;
   const quote = await wallet.quoteTransfer({ ...request, amount: { lamports: "10000000" } });
   expect.soft(rounds).toHaveLength(2);
-  sandbox.fund(main, 1_000_000n);
+  const account = sandbox.market.svm.getAccount(main);
+  if (!account.exists) throw Error("Missing payer");
+  sandbox.market.svm.setAccount({ ...account, lamports: lamports(account.lamports - 1n) });
   await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
   expect(sent()).toBe(0);
+  sandbox.fund(main, 2n);
+  expect((await wallet.confirmTransfer(quote.id)).state).toBe("confirmed");
+  expect(sandbox.market.svm.getBalance(outside)).toBe(10_000_000n);
+  expect(sent()).toBe(1);
 });
 
 it("refuses a dollar transfer without a price in the first round", async () => {

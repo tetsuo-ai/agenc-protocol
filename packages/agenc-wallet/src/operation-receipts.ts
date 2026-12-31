@@ -19,9 +19,10 @@ export interface MoneyOperation {
   allowance?: { agentId: string; usdPerSol: number; feeRetry?: { at: number; wait: number } };
   receipt: PendingListingSend; amount: string; fee: string; recorded?: boolean; jobId?: string;
 }
-export type TransferReservation =
+export type TransferReservation = { rentTerms?: string } & (
   | { quote: TransferQuote; request: TransferRequest; chainExpires?: number }
-  | { quote: CreditQuote; request: null; chainExpires: number };
+  | { quote: CreditQuote; request: null; chainExpires: number }
+);
 export interface OperationState {
   purchaseBindings?: Record<string, string | { network: string; fingerprint: string }>;
   moneyOperations?: Record<string, MoneyOperation>;

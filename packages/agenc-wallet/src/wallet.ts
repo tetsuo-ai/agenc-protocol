@@ -978,15 +978,25 @@ function reclaimTooMuch(agent: AgentRecord, asset: "SOL" | "USDC") {
   return new WalletError("NOT_ENOUGH_MONEY", `That is too much to give back from ${agent.name}'s ${asset} balance.`);
 }
 
-/** Reprice SOL for display only. Every approved base-unit balance and instruction must still match. */
+/** Compare base units in the same currency. Dollar figures are for display. */
+function atMost(now: Money, limit: Money): boolean {
+  return now.mint === limit.mint && now.decimals === limit.decimals &&
+    now.units === now.lamports && limit.units === limit.lamports && BigInt(now.lamports) <= BigInt(limit.lamports);
+}
+
+type AccountCosts = Pick<CreditQuote, "fee" | "rent" | "createRecipientAccount">;
+function accountCostsAsShown(now: AccountCosts, shown: AccountCosts): boolean {
+  return (!now.createRecipientAccount || shown.createRecipientAccount) &&
+    atMost(now.fee, shown.fee) && atMost(now.rent, shown.rent);
+}
+
+/** Even for "all" the instructions send only the credit on the card. */
 function sameTransfer(quote: TransferQuote, fresh: TransferQuote): boolean {
-  const same = (a: Money, b: Money) => a.mint === b.mint && a.decimals === b.decimals &&
-    a.units === b.units && a.lamports === b.lamports;
   return (quote.asset ?? "SOL") === fresh.asset && quote.kind === fresh.kind && quote.network === fresh.network &&
-    quote.payer === fresh.payer && quote.recipient === fresh.recipient && same(quote.credit, fresh.credit) &&
-    same(quote.retained, fresh.retained) && same(quote.fee, fresh.fee) && same(quote.maximumDebit, fresh.maximumDebit) &&
-    (quote.asset !== "USDC" || (fresh.asset === "USDC" && quote.feePayer === fresh.feePayer && quote.createRecipientAccount === fresh.createRecipientAccount &&
-      same(quote.rent, fresh.rent) && same(quote.retainedSol, fresh.retainedSol)));
+    quote.payer === fresh.payer && quote.recipient === fresh.recipient && atMost(quote.credit, fresh.credit) &&
+    atMost(quote.retained, fresh.retained) && (quote.asset !== "USDC" ? atMost(fresh.fee, quote.fee) :
+      fresh.asset === "USDC" && quote.feePayer === fresh.feePayer && accountCostsAsShown(fresh, quote) &&
+      atMost(quote.retainedSol, fresh.retainedSol));
 }
 
 function postingDebit(chain: Chain, job: JobRecord, step: "approval" | "activate" | "cancel"): string {
@@ -3127,8 +3137,8 @@ export class AgencWallet {
         throw new WalletError("APPROVAL_REQUIRED", "The action needs more funding. Review a new quote.");
       }
       if (funding?.exact && (funding.exact.expiresAt <= this.#now() ||
-        agentBalance !== BigInt(funding.exact.agentBalance.lamports) ||
-        this.#fundingFee(usdc) !== BigInt(funding.exact.transferFee.lamports))) {
+        agentBalance < BigInt(funding.exact.agentBalance.lamports) ||
+        this.#fundingFee(usdc) > BigInt(funding.exact.transferFee.lamports))) {
         throw new WalletError("PRICE_CHANGED", "Funding changed or the quote expired. Review a new quote.");
       }
       if (lamports < 0n || (lamports === 0n && usdc === 0n)) throw new WalletError("BAD_REQUEST", "That amount is not valid.");
@@ -3167,12 +3177,9 @@ export class AgencWallet {
         const rate = current === null || funding.approved ? current : this.#priceOut(current);
         if (!funding.approved) await this.#knowDay();
         const charge = lamports + fee;
-        const dailyRoom = this.#dailyRoom(this.#agentRecord(agent.id), rate);
-        if (funding.exact && BigInt(funding.exact.dailyRemaining.lamports) !== dailyRoom)
-          throw new WalletError("PRICE_CHANGED", "The remaining daily allowance changed. Review a new quote.");
         if (!funding.approved && allowanceUnknown(this.#agentRecord(agent.id), this.#dayNow()))
           throw new WalletError("APPROVAL_REQUIRED", RESTORED_ALLOWANCE_TEXT);
-        if (!funding.approved && charge > dailyRoom) {
+        if (!funding.approved && charge > this.#dailyRoom(this.#agentRecord(agent.id), rate)) {
           throw new WalletError(
             "APPROVAL_REQUIRED",
             "This funding needs your approval. Review the full earning quote first.",
@@ -3244,8 +3251,8 @@ export class AgencWallet {
     const snapshot = await this.#readBalancesNow("payment", this.mainAddress, recipient);
     if (snapshot.usdc < usdc) throw new WalletError("NOT_ENOUGH_MONEY", "There is not enough USDC in your main balance.");
     const account = await usdcTransferAccounts(this.#chain, recipient, snapshot);
-    if (exact && (readToken(snapshot.recipientAta, recipient) !== BigInt(exact.sellerFunding!.usdcAvailable!.lamports) ||
-        account.rent !== BigInt(exact.sellerFunding!.usdcAccountRent!.lamports)))
+    if (exact && (readToken(snapshot.recipientAta, recipient) < BigInt(exact.sellerFunding!.usdcAvailable!.lamports) ||
+        account.rent > BigInt(exact.sellerFunding!.usdcAccountRent!.lamports)))
       throw new WalletError("PRICE_CHANGED", "Funding changed or the quote expired. Review a new quote.");
     return account.createRecipientAccount;
   }
@@ -3273,7 +3280,7 @@ export class AgencWallet {
       const { look, rate } = await this.#transferLook(intent);
       const chainExpires = await look.clusterTime() + 120;
       const quote = await this.#transferTerms(intent, operationId(), this.#now() + 120_000, look, undefined, rate);
-      this.#saveTransfer({ quote, request: intent, chainExpires });
+      this.#saveTransfer({ quote, request: intent, chainExpires, rentTerms: (await readHireRent(look)).hex });
       return quote;
     });
   }
@@ -3335,14 +3342,15 @@ export class AgencWallet {
 
   async quoteCredit(request: CreditRequest): Promise<CreditQuote> {
     const intent = structuredClone(request);
-    const chainExpires = await this.#chain.clusterTime() + 120;
+    const look = await atOnce(this.#chain, [RENT]);
+    const chainExpires = await look.clusterTime() + 120;
     const { quote } = await feeQuote.run({ prices: new Map(), transferSizes: this.#transferSizes },
-      () => this.#creditTerms(intent, operationId(), this.#now() + 120_000));
-    this.#saveTransfer({ quote, request: null, chainExpires });
+      () => this.#creditTerms(intent, operationId(), this.#now() + 120_000, look));
+    this.#saveTransfer({ quote, request: null, chainExpires, rentTerms: (await readHireRent(look)).hex });
     return quote;
   }
 
-  async #confirmCredit(quote: CreditQuote, chainExpires: number) {
+  async #confirmCredit(quote: CreditQuote, chainExpires: number, rentTerms?: string) {
     const { id, task, recipient, expiresAt } = quote;
     const agent = Object.values(this.#store.state.agents).find(a => a.address === recipient);
     const confirm = async () => {
@@ -3360,9 +3368,12 @@ export class AgencWallet {
       ]);
       const fresh = await this.#creditTerms(request, id, expiresAt, look);
       const own = this.#paysCredit(recipient);
-      // A bot's wallet is never still: deposits of its orders come back into it by themselves. What stays there is no term of this step.
-      const terms = (from: CreditQuote) => operationFingerprint([own === "main" ? from : { ...from, retainedSol: null }]), fingerprint = terms(quote);
-      if (fingerprint !== terms(fresh.quote))
+      // The main balance left before rent returns is shown on the card.
+      const terms = ({ retainedSol, rent, fee, maximumDebit, createRecipientAccount, ...fixed }: CreditQuote) => operationFingerprint([fixed]);
+      const fingerprint = terms(quote);
+      if (fingerprint !== terms(fresh.quote) || !accountCostsAsShown(fresh.quote, quote) ||
+          (own === "main" && !atMost(quote.retainedSol, fresh.quote.retainedSol)) ||
+          rentTerms !== (await readHireRent(look ?? this.#chain)).hex)
         throw new WalletError("PRICE_CHANGED", "The collection terms changed. Review a new quote.");
       checkExpiry();
       const signer = await this.#vault.signer(own === "main" ? MAIN_KEY : own.keyId);
@@ -3542,7 +3553,8 @@ export class AgencWallet {
       if (!this.#store.operation(id)) {
         await this.#checkMoneyPending(this.mainAddress);
         const current = await contestStake(this.#chain, this.#store, this.mainAddress, q.jobId, null, q.expiresAt, q.id);
-        if (q.expiresAt <= this.#now() || q.terms !== current.terms || current.obligations.length)
+        if (q.expiresAt <= this.#now() || q.terms !== current.terms || current.obligations.length ||
+            !atMost(q.credit, current.credit) || !atMost(current.fee, q.fee))
           throw new WalletError("NOT_ALLOWED", "The registration has obligations or its quote changed.");
       }
       await this.#chain.assertSigningRevision?.();
@@ -3664,7 +3676,7 @@ export class AgencWallet {
     const entry = this.#store.state.transferQuotes?.[id] ?? this.#store.archive.operation(id)?.quotes.transfer;
     if (!entry) throw new WalletError("NOT_FOUND", "That transfer quote does not exist.");
     if (entry.request === null) return this.#first(() => approvedSend(
-      () => this.#confirmCredit(entry.quote, entry.chainExpires), () => entry.quote.expiresAt - this.#now()));
+      () => this.#confirmCredit(entry.quote, entry.chainExpires, entry.rentTerms), () => entry.quote.expiresAt - this.#now()));
     const { quote, request } = entry;
     const agent = request.agentId ? this.#agentRecord(request.agentId) : null;
     const key = agent && quote.kind !== "fund" ? agent.keyId : MAIN_KEY;
@@ -3696,7 +3708,14 @@ export class AgencWallet {
       ]);
       if (!earlier) {
         const fresh = await this.#transferTerms(request, id, quote.expiresAt, look, priced);
-        if (!sameTransfer(quote, fresh)) throw new WalletError("PRICE_CHANGED", "The transfer figures changed or expired. Review a new quote.");
+        if (!sameTransfer(quote, fresh) || entry.rentTerms !== (await readHireRent(look ?? this.#chain)).hex)
+          throw new WalletError("PRICE_CHANGED", "The transfer figures changed or expired. Review a new quote.");
+        if (request.amount === "all" && fresh.asset === "SOL") {
+          // The approved transfer may no longer empty the wallet. A nonzero balance must cover rent.
+          const left = BigInt(fresh.retained.lamports) + BigInt(fresh.credit.lamports) - amount;
+          if (left > 0n && left < await (look ?? this.#chain).getMinimumBalanceForRentExemption(0))
+            throw new WalletError("PRICE_CHANGED", "This transfer would leave less than the network minimum. Review a new quote.");
+        }
         checkExpiry();
       }
       const result = await this.#moveMoney(look, signer.address, agent?.id, () => sendOperation({ chain: this.#chain, store: this.#store, signer, id, kind: quote.kind,
@@ -3710,7 +3729,7 @@ export class AgencWallet {
           const text = quote.kind === "fund" ? `Moved money to ${agent!.name}.` : quote.kind === "reclaim" ?
             `Took money back from ${agent!.name}.` : agent ? `Sent money out of ${agent.name}'s wallet.` : "Sent money out of your balance.";
           // What left your balance, its network fee included, as the card's maximum debit counts it. A take-back names what arrived.
-          const moved = quote.kind === "reclaim" || quote.asset === "USDC" ? amount : amount + BigInt(quote.fee.lamports);
+          const moved = quote.kind === "reclaim" || quote.asset === "USDC" ? amount : amount + BigInt(result.fee);
           this.#note(draft, { kind, text, ...(quote.asset === "USDC" && { mint: USDC }),
             lamports: moved, agentId: agent?.id ?? null, signature: result.receipt.signature });
           (draft.moneyOperations ??= {})[id] = { ...result, recorded: true };
@@ -4269,7 +4288,7 @@ export class AgencWallet {
       const task = record.mint ? await taskAddressFor(address, values.hexToBytes(record.taskIdHex)) : undefined;
       const accounts = [protocol, ...await orderAccounts(address, task, !isRequest(record))];
       const look = await atOnce(price ? beforeItIsMade(price.chain, accounts.filter(key => !price.accounts.includes(key))) : this.#chain, accounts);
-      const rent = service ? await readHireRent(look) : undefined;
+      const rent = service || record.mint === USDC ? await readHireRent(look) : undefined;
       const deposits = await this.#jobDeposits(record, address, look, rent?.minimumBalance, this.ownerGuard !== undefined).catch(error => {
         // The exact USDC shortfall discloses the owner's balance to the requesting agent.
         if (payer !== preferred && error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY")
@@ -5176,11 +5195,10 @@ export class AgencWallet {
     // A contest keeps its exact dollar total: its approval may include a stated overage of the daily allowance.
     checkPriceLimit(BigInt(job.priceLamports), job.terms?.contest ? job.maxPriceCents : buyerPriceLimit(job), rate, job.mint);
     const { protocolFeeBps } = await readProtocolConfig(chain);
+    // A payment to a record can reduce the shortfall. The rent schedule stays fixed.
+    if (job.mint === USDC && (await readHireRent(chain)).hex !== quote.rentTerms)
+      throw new WalletError("PRICE_CHANGED", "The account rent changed. Request a new quote.");
     if (!isRequest(job)) {
-      // Token account rent quotes may be cached. Check the same sysvar
-      // bytes the hire will guard before accepting the owner's decision.
-      if (job.mint === USDC && (await readHireRent(chain)).hex !== quote.rentTerms)
-        throw new WalletError("PRICE_CHANGED", "The account rent changed. Request a new quote.");
       const listing = await readHireableListing(chain, toAddress(job.listing, "service"));
       if (listing.mint !== job.mint || listing.version.toString() !== job.expectedVersion || values.bytesToHex(listing.specHash) !== job.listingSpecHashHex)
         throw new WalletError("PRICE_CHANGED", "The service fulfilment terms changed. Request a new quote.");
@@ -5206,7 +5224,12 @@ export class AgencWallet {
           operatorFeeBps: listing.operatorFeeBps, usdPerSol: rate });
       }
     }
-    if (quote.networkFees !== deposits.networkFees.toString() || quote.cancellationRent !== deposits.cancellationRent.toString() || quote.protocolFeeBps !== protocolFeeBps || quote.total !== deposits.total.toString() || quote.kept !== deposits.kept.toString()) {
+    // The card lists posting and cancellation separately. A saving on one cannot cover a rise in the other.
+    const fits = (current: bigint, shown: bigint) => job.mint === USDC ? current <= shown : current === shown;
+    if (quote.networkFees !== deposits.networkFees.toString() || quote.protocolFeeBps !== protocolFeeBps ||
+        !quote.cancellationRent || !fits(deposits.cancellationRent, BigInt(quote.cancellationRent)) ||
+        !fits(deposits.kept - deposits.cancellationRent, BigInt(quote.kept) - BigInt(quote.cancellationRent)) ||
+        !fits(deposits.total, BigInt(quote.total))) {
       throw new WalletError("PRICE_CHANGED", "The deposit or fees changed. Request a new quote.");
     }
     return rate!;
@@ -8925,7 +8948,7 @@ export class AgencWallet {
       const signer=await this.#signer(agent.keyId);
       const plan=await waiverPlan(this.#chain,quote.task as Address,provider,signer);
       if (!plan || plan.terms.worker!==quote.worker || plan.terms.buyer!==quote.buyer ||
-          plan.terms.deadline!==quote.deadline || plan.terms.feeLamports!==quote.feeLamports) throw changed();
+          plan.terms.deadline!==quote.deadline || BigInt(plan.terms.feeLamports) > BigInt(quote.feeLamports)) throw changed();
       const assertAuthorized=()=>{ if (this.#now()>=quote.expiresAt) throw changed(); };
       assertAuthorized();
       try {
@@ -13085,8 +13108,10 @@ export class AgencWallet {
         entry.before !== this.#sellerRevision(this.#agentRecord(agent.id))) {
         throw new WalletError("PRICE_CHANGED", "The service or earning settings changed. Review a new quote.");
       }
-      const balance = await this.#chain.getBalance(agent.address as Address);
       const rows = entry.quote.sellerFunding;
+      const quoted = BigInt(entry.quote.fromMain.lamports);
+      let usdc = BigInt(rows?.usdcFromMain?.lamports ?? "0");
+      let missing: bigint;
       if (confirm) {
         const fresh = await this.#earningQuote(agent, entry.offers, entry.quote.capacity && entry.offers.at(-1)?.id,
           rows?.usdcFromMain !== undefined || rows?.usdcShortfall !== undefined);
@@ -13106,32 +13131,31 @@ export class AgencWallet {
           if (!sameServiceAdmission(admission, entry.quote.serviceAdmission))
             throw new WalletError("PRICE_CHANGED", "The service budget changed. Review a new quote.");
         }
-        if (JSON.stringify(fresh.capacity) !== JSON.stringify(entry.quote.capacity))
-          throw new WalletError("PRICE_CHANGED", "The number of open hires changed. Review a new quote.");
+        if (fresh.capacity?.proposed !== entry.quote.capacity?.proposed || fresh.capacity?.pausing !== entry.quote.capacity?.pausing)
+          throw new WalletError("PRICE_CHANGED", "The service capacity changed. Review a new quote.");
         if (entry.quote.sellerFunding && fresh.sellerFunding) {
           // Lamports per row: a dollar figure from a newer rate is the same approval.
           if (!sameFundingLamports(entry.quote.sellerFunding, fresh.sellerFunding))
             throw new WalletError("PRICE_CHANGED", "The funding breakdown changed. Review a new quote.");
         }
-        for (const key of ["registration", "listings", "checks", "workingReserve", "networkReserve", "fromMain", "transferFee", "dailyRemaining"] as const) {
-          if (fresh[key].lamports !== entry.quote[key].lamports)
-            throw new WalletError("PRICE_CHANGED", "The funding figures changed. Review a new quote.");
+        // The owner approved this funding. Only automatic refills depend on today's remaining allowance.
+        if (entry.quote.expiresAt <= this.#now() || fresh.networkReserve.lamports !== entry.quote.networkReserve.lamports ||
+            !atMost(entry.quote.agentBalance, fresh.agentBalance) ||
+            (["registration", "listings", "checks", "workingReserve", "fromMain", "transferFee"] as const)
+              .some(key => !atMost(fresh[key], entry.quote[key])))
+          throw new WalletError("PRICE_CHANGED", "The funding figures changed. Review a new quote.");
+        missing = BigInt(fresh.fromMain.lamports);
+        usdc = BigInt(fresh.sellerFunding?.usdcFromMain?.lamports ?? "0");
+      } else {
+        const balance = await this.#chain.getBalance(agent.address as Address);
+        missing = entry.target > balance ? entry.target - balance : 0n;
+        if (usdc > 0n) {
+          const now = BigInt(rows!.usdcDeposits!.lamports) - (await this.#readBalancesNow("payment", agent.address as Address)).usdc;
+          usdc = now < usdc ? now > 0n ? now : 0n : usdc;
         }
       }
-      const missing = entry.target > balance ? entry.target - balance : 0n;
-      const quoted = BigInt(entry.quote.fromMain.lamports), quotedUsdc = BigInt(rows?.usdcFromMain?.lamports ?? "0");
-      const fee = this.#fundingFee(quotedUsdc);
-      if (confirm && (entry.quote.expiresAt <= this.#now() || missing !== quoted ||
-        (quoted + quotedUsdc > 0n && fee !== BigInt(entry.quote.transferFee.lamports)))) {
-        throw new WalletError("PRICE_CHANGED", "Funding changed or the quote expired. Review a new quote.");
-      }
       const amount = missing < quoted ? missing : quoted;
-      // A yes to the transfer alone moves no more than what is still missing, in USDC as in SOL.
-      let usdc = quotedUsdc;
-      if (!confirm && usdc > 0n) {
-        const now = BigInt(rows!.usdcDeposits!.lamports) - (await this.#readBalancesNow("payment", agent.address as Address)).usdc;
-        usdc = now < usdc ? now > 0n ? now : 0n : usdc;
-      }
+      const fee = this.#fundingFee(usdc);
       if (amount + usdc > 0n && amount + fee > BigInt(entry.quote.totalFromMain.lamports)) {
         throw new WalletError("PRICE_CHANGED", "The funding fee changed. Review a new quote.");
       }

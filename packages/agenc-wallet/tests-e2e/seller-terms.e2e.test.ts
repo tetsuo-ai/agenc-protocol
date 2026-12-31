@@ -1,7 +1,7 @@
 import path from "node:path";
-import { getBase64EncodedWireTransaction, getSignatureFromTransaction, type Address } from "@solana/kit";
+import { getBase64EncodedWireTransaction, getSignatureFromTransaction, lamports, type Address } from "@solana/kit";
 import { StateStore } from "../src/store.js";
-import { findClaimPda, findEscrowPda, findTaskPda, findTaskSubmissionPda, values } from "@tetsuo-ai/marketplace-sdk";
+import { getServiceListingDecoder, getServiceListingEncoder, findClaimPda, findEscrowPda, findTaskPda, findTaskSubmissionPda, values } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
 import { fixedPrice } from "../src/pricing.js";
 import { checkHireOperator } from "../src/payable-operator.js";
@@ -11,7 +11,7 @@ import {
   DEFAULT_SELLER_TERMS,
   SELLER_CATEGORIES,
 } from "../src/client/seller-terms.js";
-import { confirmPayout, REVIEW_ALLOWANCE, eventually, startWorld, type World } from "./harness.js";
+import { accountsThrough, confirmPayout, REVIEW_ALLOWANCE, eventually, startWorld, type World } from "./harness.js";
 
 const earn = {
   executor: {
@@ -243,8 +243,11 @@ it("validates the same terms before quoting and saving", async () => {
   }
 });
 
-it("publishes for an agent already earning and pauses for a lower capacity with one approval", async () => {
-  world = await startWorld({ earn });
+it("keeps a capacity change when a hire ends and still binds the proposed limit", async () => {
+  let open: string | undefined;
+  world = await startWorld({ earn, chain: base => accountsThrough(base, (key, row) => key === open && row
+    ? { ...row, data: Uint8Array.from(getServiceListingEncoder().encode({ ...getServiceListingDecoder().decode(row.data), openJobs: 1 })) }
+    : row) });
   const { wallet } = world;
   const seller = await wallet.createAgent();
   const startup = await wallet.quoteEarn(seller.id);
@@ -258,6 +261,10 @@ it("publishes for an agent already earning and pauses for a lower capacity with 
     const input = { ...service, terms: { maxOpenJobs } };
     const before = await world.balance(wallet.mainAddress);
     const quote = await wallet.quoteEarn(seller.id, input, id);
+    if (open) {
+      expect(quote.capacity).toEqual({ open: 1, proposed: maxOpenJobs, pausing: true });
+      open = undefined;
+    }
     await wallet.setOffer(seller.id, input, id, quote.quoteId);
     const live = await eventually(async () => {
       await wallet.tick();
@@ -274,6 +281,10 @@ it("publishes for an agent already earning and pauses for a lower capacity with 
     return live;
   };
   const offer = await publish(0);
+  const stale = await wallet.quoteEarn(seller.id, { ...service, terms: { maxOpenJobs: 3 } }, offer.id);
+  await expect(wallet.setOffer(seller.id, { ...service, terms: { maxOpenJobs: 2 } }, offer.id, stale.quoteId))
+    .rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  open = offer.listing!;
   await publish(2, offer.id);
 }, 60000);
 
@@ -429,18 +440,29 @@ it("checks the buyer, derived task and escrow against the operator", async () =>
   }
 });
 
-it("requires new approval on a changed transfer even within the allowance", async () => {
-  world = await startWorld({ earn });
+it("funds only the SOL still needed after a payment and a rate change", async () => {
+  let rate = 100;
+  world = await startWorld({ earn, config: { prices: { solUsd: async () => rate } } });
   const { wallet } = world;
   const seller = await wallet.createAgent();
   await wallet.setPolicy(seller.id, { askAboveCents: 5000, refill: { enabled: true, topUpToCents: 0, perDayCents: 5000 } });
-  const quote = await wallet.quoteEarn(seller.id, service);
-  expect(quote.requiresApproval).toBe(false);
   world.sandbox.fund(seller.address as Address, 2_000_000n);
+  const stale = await wallet.quoteEarn(seller.id, service);
   const before = await world.balance(wallet.mainAddress);
-  await expect(wallet.setOffer(seller.id, service, undefined, quote.quoteId)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  const row = world.sandbox.market.svm.getAccount(seller.address as Address);
+  if (!row.exists) throw Error("Missing seller");
+  world.sandbox.market.svm.setAccount({ ...row, lamports: lamports(row.lamports - 1n) });
+  await expect(wallet.setOffer(seller.id, service, undefined, stale.quoteId)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
   expect(await world.balance(wallet.mainAddress)).toBe(before);
   expect((await wallet.overview()).agents[0]!.earn.offers).toHaveLength(0);
+  const quote = await wallet.quoteEarn(seller.id, service);
+  expect(quote.requiresApproval).toBe(false);
+  world.sandbox.fund(seller.address as Address, 1_000_000n);
+  rate = 101;
+  world.clock.now += 61_000;
+  expect((await wallet.quoteEarn(seller.id, service)).dailyRemaining.lamports).not.toBe(quote.dailyRemaining.lamports);
+  await wallet.setOffer(seller.id, service, undefined, quote.quoteId);
+  expect(before - await world.balance(wallet.mainAddress)).toBe(BigInt(quote.totalFromMain.lamports) - 1_000_000n);
 });
 
 it("keeps the rounded-zero operator split in the preview and paid receipt after cleanup", async () => {

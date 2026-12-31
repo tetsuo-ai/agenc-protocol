@@ -302,7 +302,7 @@ describe("an approval this wallet will sign", () => {
 });
 
 describe("priced moderator payments", () => {
-  const sized = { computeUnitLimit: 96_002, computeUnitPrice: 25_000n };
+  const sized = { computeUnitLimit: 96_002, computeUnitPrice: 25_000n, unitsConsumed: 80_001n };
   const limit = getSetComputeUnitLimitInstruction(sized.computeUnitLimit);
   const price = getSetComputeUnitPriceInstruction(sized.computeUnitPrice);
   const measure = vi.fn(async () => sized);
@@ -332,13 +332,13 @@ describe("priced moderator payments", () => {
   it.each([
     { maximumFee: 60_000n, price: 25_000n, expectedFee: 12_401n },
     { maximumFee: 10_000n, price: 0n, expectedFee: 10_000n },
-  ])("holds the moderator to the funded job fee of $maximumFee lamports", async row => {
+  ])("holds the moderator to the funded job fee of $maximumFee lamports and the measured units", async row => {
     const calls: string[] = [];
     const transport: RpcTransport = async ({ payload }) => {
       const { method, id } = payload as { method: string; id: string };
       calls.push(method);
       if (method === "getRecentPrioritizationFees") return { jsonrpc: "2.0", id, result: [{ slot: 1, prioritizationFee: 25_000 }] } as never;
-      if (method === "simulateTransaction") return { jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: { err: null, unitsConsumed: 80_001 } } } as never;
+      if (method === "simulateTransaction") return { jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: { err: null, unitsConsumed: 96_002 } } } as never;
       throw new Error("Unexpected RPC " + method);
     };
     const chain = createRpcChain({ network: "mainnet", rpcUrl: "https://rpc.invalid", transport });
@@ -349,6 +349,9 @@ describe("priced moderator payments", () => {
       checkApprovalTransaction(wire, { ...EXPECTED, maximumFee: row.maximumFee, computeBudgetFor: chain.computeBudgetFor! }));
     expect(result.feeLamports).toBe(row.expectedFee);
     expect(calls).toEqual(["getRecentPrioritizationFees", "simulateTransaction"]);
+    const short = await build([getSetComputeUnitLimitInstruction(96_001), getSetComputeUnitPriceInstruction(row.price), await taskApproval()]);
+    await expect(checkApprovalTransaction(short, { ...EXPECTED, maximumFee: row.maximumFee, computeBudgetFor: chain.computeBudgetFor! }))
+      .rejects.toThrow(/compute limit/);
   });
 
   it("checks the moderator signature on the final message before sizing it", async () => {
@@ -369,13 +372,16 @@ describe("priced moderator payments", () => {
     expect(measure).not.toHaveBeenCalled();
   });
 
-  it("withholds unpriced, changed and over-cap payments before the payer signs", async () => {
+  it("accepts a measured approval that fits and withholds undersized or over-cap payments", async () => {
     const body = await taskApproval();
     await expect(checkApprovalTransaction(await build([body]), priced)).rejects.toThrow(/must include/);
     await expect(checkApprovalTransaction(await build([limit, getSetComputeUnitPriceInstruction(24_999n), body]), priced))
-      .rejects.toThrow(/different network fee/);
-    await expect(checkApprovalTransaction(await build([getSetComputeUnitLimitInstruction(97_000), price, body]), priced))
-      .rejects.toThrow(/different network fee/);
+      .resolves.toBeDefined();
+    for (const units of [80_001, 97_000])
+      await expect(checkApprovalTransaction(await build([getSetComputeUnitLimitInstruction(units), price, body]), priced))
+        .resolves.toBeDefined();
+    await expect(checkApprovalTransaction(await build([getSetComputeUnitLimitInstruction(80_000), price, body]), priced))
+      .rejects.toThrow(/compute limit/);
     await expect(checkApprovalTransaction(await build([limit, getSetComputeUnitPriceInstruction(999_999n), body]), priced))
       .rejects.toThrow(/cannot be trusted/);
     await expect(checkApprovalTransaction(await build([limit, price, price, body]), priced)).rejects.toThrow(/cannot be trusted/);

@@ -438,9 +438,9 @@ it("recovers a failed file upload after restart without a second bond or an earl
   expect(Buffer.from((await w.sandbox.services.fetchFile(hash))!)).toEqual(bytes);
 }, 120_000);
 
-it("refuses an acceptance whose quote is a minute old, whose fee changed or whose time runs out on the way", async () => {
+it("accepts a cheaper waiver and refuses a higher fee or an expired quote", async () => {
   let fee: string | null = null, late = false;
-  w = await startWorld({ earn: EARN, chain: base => ({ ...base, simulateWork: async (...args) => {
+  w = await startWorld({ earn: EARN, chain: base => ({ ...base, transferFeeLamports: 10_000n, simulateWork: async (...args) => {
     const sim = await base.simulateWork!(...args);
     if (late) w!.clock.now += 60_000;
     return sim && fee ? { ...sim, fee } : sim;
@@ -453,9 +453,9 @@ it("refuses an acceptance whose quote is a minute old, whose fee changed or whos
   const old = await wallet.turnDownQuote(id, true);
   w.clock.now += 60_000;
   await refused(old);
-  const cheaper = await wallet.turnDownQuote(id, true);
-  fee = String(BigInt(cheaper!.feeLamports) - 1n);
-  await refused(cheaper);
+  const higher = await wallet.turnDownQuote(id, true);
+  fee = "10000";
+  await refused(higher);
   fee = null;
   const slow = await wallet.turnDownQuote(id, true);
   late = true;
@@ -464,7 +464,9 @@ it("refuses an acceptance whose quote is a minute old, whose fee changed or whos
   // Nothing went out, and the job can still be disputed or accepted.
   expect(await w.balance(seller.address)).toBe(before);
   expect(await wallet.getJob(id, true)).toMatchObject({ status: "in_review", canDispute: true });
+  fee = "10000";
   const now = await wallet.turnDownQuote(id, true);
+  fee = null;
   expect((await wallet.acceptTurnDown(id, now!.id, true, true)).signature).toBeTruthy();
 }, 90_000);
 

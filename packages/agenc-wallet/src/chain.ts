@@ -129,7 +129,7 @@ export interface Chain {
   postPrice?(payer: Address): Promise<bigint>;
   unitPriceFor?(writable: readonly Address[]): Promise<bigint>;
   /** Price the instructions a hosted moderator has already built. */
-  computeBudgetFor?(payer: Address, instructions: readonly Instruction[], payment?: Transaction): Promise<ComputeBudget>;
+  computeBudgetFor?(payer: Address, instructions: readonly Instruction[], payment?: Transaction): Promise<ComputeBudget & { unitsConsumed?: bigint }>;
   /** Total network fee for a transaction whose instructions are known. */
   quoteFee?(payer: Address, instructions: readonly Instruction[]): Promise<bigint>;
   simulateWork?(payer: Address, ix: Instruction, guards?: readonly Instruction[]): Promise<WorkSimulation | null>;
@@ -997,11 +997,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       if (payment && approval?.posting) {
         approval.moderatorAt = Date.now();
         approval.hashAt ??= approval.moderatorAt;
-        return (await estimateBudget(rpc, payer, instructions, approvalPrice(), undefined, false, {
-          transaction: payment, waitForNode: () => inUse().sleep(500, transportSignal()),
-        })).budget;
       }
-      return (await budgetFor(payer, instructions, false, approvalPrice())).budget;
+      const estimate = await estimateBudget(rpc, payer, instructions, approvalPrice(), undefined, false,
+        payment && approval?.posting ? {
+          transaction: payment, waitForNode: () => inUse().sleep(500, transportSignal()),
+        } : undefined);
+      return { ...estimate.budget, ...(estimate.unitsConsumed && { unitsConsumed: estimate.unitsConsumed }) };
     },
     quoteFee: async (payer, instructions) => (await budgetFor(payer, instructions)).fee,
     // WorkDisplays supplies its own reader. The alternative button during a
@@ -1089,7 +1090,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
             const { budget, fee, key } = await previews.offer(signer.address, instructions,
               () => estimateBudget(rpc, signer.address, instructions, options.computeUnitPrice, tables));
             const expected = sendOptions?.expectedFee ?? feeQuote.getStore()?.expectedFee;
-            if (expected !== undefined && fee !== expected)
+            if (expected !== undefined && fee > expected)
               throw new WalletError("PRICE_CHANGED", "The network fee changed. Review a new quote.");
             const round = currentChecks();
             if (round) round.priced = !!key && !!feeQuote.getStore()?.checked?.has(key);

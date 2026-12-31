@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { restoreBackup } from "../src/backup.js";
-import { generateKeyPairSigner, SolanaError, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
+import { generateKeyPairSigner, lamports, type Address, SolanaError, SOLANA_ERROR__JSON_RPC__SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE,
   SOLANA_ERROR__TRANSACTION_ERROR__BLOCKHASH_NOT_FOUND } from "@solana/kit";
 import { createRpcTransport, type RpcTransportRpc } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it } from "vitest";
@@ -257,4 +257,36 @@ it("restores owner-only pending transfers without sending, and disables retry af
   await w.wallet.confirmTransfer(q.id);
   expect(sends).toBe(1);
   expect(await w.balance(a.address)).toBe(0n);
+});
+
+it("returns more on retirement after a payment, never less or for a higher fee", async () => {
+  let arrive: (() => void) | undefined, extraFee = 0n;
+  w = await startWorld({ chain: base => ({ ...base, transferFeeLamports: 6_000n,
+    async simulateWork(...args) {
+      arrive?.();
+      arrive = undefined;
+      const sim = await base.simulateWork!(...args);
+      if (sim && extraFee) {
+        const payer = sim.changes.find(row => row.address === args[0])!;
+        payer.delta = String(BigInt(payer.delta) - extraFee);
+        sim.fee = String(BigInt(sim.fee) + extraFee);
+      }
+      return sim;
+    },
+  }) });
+  const id = await finishContest(), { wallet, sandbox } = w;
+  const first = await wallet.quoteContestRetirement(id), key = first.registration as Address;
+  sandbox.fund(key, 1n);
+  const quote = await wallet.quoteContestRetirement(id), row = sandbox.market.svm.getAccount(key);
+  if (!row.exists) throw Error("Missing registration");
+  sandbox.market.svm.setAccount({ ...row, lamports: lamports(row.lamports - 1n) });
+  await expect(wallet.retireContestRegistration(quote.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  sandbox.fund(key, 2n);
+  extraFee = 1n;
+  await expect(wallet.retireContestRegistration(quote.id)).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+  extraFee = 0n;
+  arrive = () => sandbox.fund(key, 3n);
+  const result = await wallet.retireContestRegistration(quote.id);
+  expect(arrive).toBeUndefined();
+  expect(result.actualCreditLamports).toBe(String(BigInt(quote.credit.lamports) + 4n));
 });

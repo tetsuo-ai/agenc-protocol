@@ -13,11 +13,21 @@ describe("a funding yes after a rate move", () => {
     expect(sameFundingLamports(rows(100), rows(101))).toBe(true);
     expect(sameFundingLamports({ ...(rows(100) as object), price: row("1", 1) } as never, rows(100))).toBe(true);
   });
-  it("refuses a lamport that moved, or a row that came or went", () => {
+  it("accepts cheaper funding, keeps deposits exact and refuses less money", () => {
+    const withRow = (key: string, value: string) => ({ ...(rows(100) as object), [key]: row(value, 0) }) as never;
+    for (const key of ["usdcAvailable", "reclaimNow"]) {
+      expect(sameFundingLamports(rows(100), withRow(key, "1"))).toBe(true);
+      expect(sameFundingLamports(withRow(key, "1"), rows(100))).toBe(false);
+    }
+    for (const key of ["usdcAccountRent", "firstClaimRecordRent", "usdcFromMain", "usdcShortfall"]) {
+      expect(sameFundingLamports(withRow(key, "1"), rows(100))).toBe(true);
+      expect(sameFundingLamports(rows(100), withRow(key, "1"))).toBe(false);
+    }
+    expect(sameFundingLamports(rows(100), withRow("claimDeposits", "499999"))).toBe(false);
     const moved = { ...(rows(100) as object), setupFees: row("15001", 0) } as never;
     expect(sameFundingLamports(rows(100), moved)).toBe(false);
     const extra = { ...(rows(100) as object), alreadyStaked: row("0", 0) } as never;
-    expect(sameFundingLamports(rows(100), extra)).toBe(false);
+    expect(sameFundingLamports(rows(100), extra)).toBe(true);
   });
   it("binds the service capability, not the budget at the rate of the moment", () => {
     expect(sameServiceAdmission({ minimumPriceLamports: "11", modelBudgetCents: 27, capabilities: "1" },

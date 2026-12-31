@@ -8,7 +8,7 @@ import {
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS as program,
   AgencError, failedTokenPayment, toAgencError, facade, SURFACE_REVISION_OFFSET,
-  findAgentPda, findWorkerStatsPda, findProtocolConfigPda, findCreatorStatsPda,
+  findAgentPda, findWorkerStatsPda, findProtocolConfigPda, findCreatorStatsPda, findCreateTaskHumanlessAuthorityRateLimitPda,
   findClaimPda, findHireRecordPda, findTaskSubmissionPda,
   findTaskJobSpecPda,
   getCreatorStatsSize, getSetTaskJobSpecDiscriminatorBytes,
@@ -28,7 +28,7 @@ import {
 import { loadState, uploadResult } from "@tetsuo-ai/agenc-worker";
 import { afterEach, expect, it, vi } from "vitest";
 import { ADDRESS_LOOKUP_TABLE_PROGRAM_ADDRESS, getAddressLookupTableEncoder } from "@solana-program/address-lookup-table";
-import { openJob, workingWorld } from "./standing-world.js";
+import { openJob, priceInUsdc, workingWorld } from "./standing-world.js";
 import { StateStore } from "../src/store.js";
 import { pendingDebit } from "../src/child-reservations.js";
 import { transactionAccounts } from "../src/work-simulation.js";
@@ -646,8 +646,9 @@ it("keeps a USDC credit listed through refusal, expiry, a changed fee and an uns
   await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
   fee--;
   put(await ata(recipient), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
-  await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
   const partial = await wallet.quoteCredit(request);
+  put(await ata(recipient), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 999_999n);
+  await expect(wallet.confirmTransfer(partial.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
   expect(partial.rent.lamports).toBe("1039280");
   await fund(recipient, 0n, 2);
   await expect(wallet.confirmTransfer(partial.id)).rejects.toThrow(/frozen/);
@@ -660,6 +661,9 @@ it("keeps a USDC credit listed through refusal, expiry, a changed fee and an uns
   const ready = await wallet.quoteCredit(request);
   expect(ready.createRecipientAccount).toBe(false);
   expect(ready.rent.lamports).toBe("0");
+  put(await ata(recipient), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 2_039_280n);
+  await expect(wallet.confirmTransfer(ready.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  await fund(recipient, 0n);
   world.clock.now += 121_000;
   await expect(wallet.confirmTransfer(ready.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
   expect(await wallet.pendingTransfers()).toEqual([]);
@@ -667,6 +671,27 @@ it("keeps a USDC credit listed through refusal, expiry, a changed fee and an uns
   await expect(wallet.quoteCredit(request)).rejects.toMatchObject({ code: "NOT_ENOUGH_MONEY" });
   expect(await wallet.listUsdcCredits()).toHaveLength(1);
   expect(await balance(recipient)).toBe(0n);
+  put(recipient, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000_000n);
+  const current = await wallet.quoteCredit(request);
+  put(recipient, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 999_999_999n);
+  await expect(wallet.confirmTransfer(current.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  world.sandbox.fund(recipient, 2n);
+  expect((await wallet.confirmTransfer(current.id)).state).toBe("confirmed");
+  expect(await balance(recipient)).toBe(1_000_001n);
+});
+
+it.each(["partly funded", "open"])("collects a credit when the recipient account is %s by confirmation", async state => {
+  let fee = 5_001n;
+  world = await startWorld({ chain: base => ({ ...base, transferFeeLamports: 5_002n, quoteFee: async () => fee }) });
+  const request = await missingRefund(), { wallet } = world;
+  const quote = await wallet.quoteCredit(request);
+  if (state === "open") await fund(request.recipient, 0n);
+  else put(await ata(request.recipient), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
+  fee++;
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  fee = 5_000n;
+  expect((await wallet.confirmTransfer(quote.id)).state).toBe("confirmed");
+  expect(await balance(request.recipient)).toBe(1_000_001n);
 });
 
 it.each(["failed", "lost reply", "status offline", "ledger changed"])("retains a USDC collection receipt after %s without sending again", async scenario => {
@@ -1158,8 +1183,14 @@ it("rechecks USDC, SOL rent, fee and account state before an owner transfer", as
   fee++;
   await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
   fee--;
-  await fund(outside, 7n);
+  await fund(main, 9_999_999n);
   await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  await fund(main, 10_000_001n);
+  await fund(outside, 7n);
+  expect((await wallet.confirmTransfer(quote.id)).state).toBe("confirmed");
+  expect(await balance(outside)).toBe(1_000_008n);
+  expect(await balance(main)).toBe(9_000_000n);
+  await fund(main, 10_000_000n);
   const next = await wallet.quoteTransfer(withdrawal);
   await fund(main, 1_000_000n);
   await expect(wallet.confirmTransfer(next.id)).rejects.toThrow(/enough USDC/);
@@ -1179,11 +1210,12 @@ it("retains SOL for fees and only charges the missing part of the ATA rent", asy
   put(address, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, rent - 1n);
   const quote = await world.wallet.quoteTransfer(withdrawal);
   expect(quote).toMatchObject({ createRecipientAccount: true, rent: { lamports: "1" } });
-  put(address, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, rent);
+  put(address, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, rent - 2n);
   await expect(world.wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  put(address, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, rent);
   const fresh = await world.wallet.quoteTransfer(withdrawal);
   expect(fresh).toMatchObject({ createRecipientAccount: true, rent: { lamports: "0" } });
-  expect((await world.wallet.confirmTransfer(fresh.id)).state).toBe("confirmed");
+  expect((await world.wallet.confirmTransfer(quote.id)).state).toBe("confirmed");
   expect(await balance(outside)).toBe(1_000_001n);
 });
 
@@ -1849,7 +1881,18 @@ it
           expect(plan!.terms).toMatchObject({ task, worker: authority.address, buyer: owner });
           await client.send([plan!.ix]);
         } else if (exit !== "expire") {
-          await pay("bond",600000n, () => sendDisputeTurnDown(sandbox.chain, authority, task, worker));
+          if (exit === "partial records") {
+            const bond = await facade.findRejectionDisputeBondPda(task);
+            const deposit = (amount: bigint) => put(bond, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, amount);
+            const dispute = (amount: bigint, approved = 600000n) => sendDisputeTurnDown({
+              ...sandbox.chain, quoteFee: async () => { deposit(amount); return 5000n; },
+            }, authority, task, worker, undefined, undefined, undefined, approved);
+            deposit(1000000n);
+            await expect(dispute(1000001n, 599999n)).rejects.toThrow(/bond changed/);
+            await expect(dispute(999999n)).rejects.toThrow(/rent/);
+            deposit(1000000n);
+            await pay("bond", 600000n, () => dispute(1000001n));
+          } else await pay("bond",600000n, () => sendDisputeTurnDown(sandbox.chain, authority, task, worker));
           expect(await balance(authority.address)).toBe(1_400_000n);
           if (exit === "deferred refund and bond") await fund(owner, 8_999_999n, 2);
           if (exit === "partial records") {
@@ -2822,11 +2865,15 @@ it.skipIf(!programPath).each([
       const enable = await wallet.quoteEarn(seller.id, undefined, undefined, 200);
       await wallet.setEarn(seller.id, true, 200, enable.quoteId);
     }
+    const destination = await ata(seller.address as Address);
+    put(destination, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
     const old = await wallet.quoteEarn(seller.id, offer);
-    put(await ata(seller.address as Address), Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
-    await expect(wallet.setOffer(seller.id, offer, undefined, old.quoteId)).rejects.toThrow();
+    put(destination, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 999_999n);
+    await expect(wallet.setOffer(seller.id, offer, undefined, old.quoteId)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    put(destination, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
     const funding = await wallet.quoteEarn(seller.id, offer);
     expect(funding.sellerFunding!.usdcAccountRent!.lamports).toBe("1039280");
+    put(destination, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_001n);
     await wallet.setOffer(seller.id, offer, undefined, funding.quoteId);
     const listing = await eventually(async () => {
       await wallet.tick();
@@ -3752,9 +3799,9 @@ it.skipIf(!programPath).each(["request","hire"])(
     await expect(send({...chain,quoteFee:async () => { add(book,999999n); return 5000n; }})).rejects.toThrow(/rent/);
     add(book,1000000n);
     expect(sends).toBe(0);
-    await send(chain);
+    await send({...chain, quoteFee: async () => { add(book, 1890880n); return 5000n; }});
     expect(sends).toBe(1);
-    expect(await chain.getBalance(owner)).toBe(0n);
+    expect(await chain.getBalance(owner)).toBe(890880n);
     expect(await balance(owner)).toBe(0n);
     expect(await balance(escrow)).toBe(1000001n);
     const cancel = await creatorRecordCost(chain,owner,undefined,true);
@@ -3763,13 +3810,19 @@ it.skipIf(!programPath).each(["request","hire"])(
     await expect(sendCancel(chain,payer,task,null)).rejects.toThrow(/SOL/);
     expect(sends).toBe(1);
     add(owner,cancel + 5000n);
-    await sendCancel(chain,payer,task,null);
+    const cancelWith = (balance: bigint) => sendCancel({ ...chain, quoteFee: async () => {
+      add(stats, balance);
+      return 5000n;
+    } }, payer, task, null);
+    await expect(cancelWith(999999n)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    add(stats, 1000000n);
+    await cancelWith(1000001n);
     expect(await chain.getBalance(stats)).toBe(1788720n);
     expect(await balance(owner)).toBe(1000001n);
     expect(await chain.readRawAccount(escrow)).toBeNull();
-    expect(await chain.getBalance(owner)).toBe(6883440n + 2039280n + 1294560n);
-    console.log("CREATION",JSON.stringify({kind,charged:charged.map(String),fee:"5000",debit:String(due),
-      principal:"1000001",cancelRecord:String(cancel),cancelFee:"5000",returned:"10217280"}));
+    expect(await chain.getBalance(owner)).toBe(6883440n + 2039280n + 1294560n + 1n);
+    console.log("CREATION",JSON.stringify({kind,charged:charged.map(String),fee:"5000",debit:String(due - 890880n),
+      principal:"1000001",cancelRecord:String(cancel - 1n),cancelFee:"5000",returned:"10217280"}));
   },
 );
 
@@ -4345,3 +4398,83 @@ it.skipIf(!programPath)("restricts a chosen USDC job to the quoted deposit and p
   expect(await balance(who)).toBe(1_250_000n);
   expect((await wallet.getJob(other.id,true)).status).toBe("waiting");
 }, 60_000);
+
+it.each(["fund", "reclaim", "withdraw"] as const)("sends only the SOL shown for %s all after a payment", async kind => {
+  world = await startWorld();
+  const { wallet, sandbox } = world;
+  const agent = await wallet.createAgent("Writer");
+  const source = kind === "fund" ? wallet.mainAddress : agent.address as Address;
+  sandbox.fund(agent.address as Address, 100_000_000n);
+  const quote = await wallet.quoteTransfer(kind === "withdraw" ? { kind, agentId: agent.id, to: outside, amount: "all" }
+    : { kind, agentId: agent.id, amount: "all" });
+  const before = await world.balance(quote.recipient), row = sandbox.market.svm.getAccount(source);
+  if (!row.exists) throw Error("Missing payer");
+  sandbox.market.svm.setAccount({ ...row, lamports: lamports(row.lamports - 1n) });
+  await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  sandbox.fund(source, 2n);
+  const retained = BigInt(quote.retained.lamports);
+  if (!retained) {
+    // Money can only leave an empty wallet or one with at least the network minimum.
+    // Leaving one lamport would lose a fee. Sending it would exceed the approval.
+    await expect(wallet.confirmTransfer(quote.id)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+    expect(await wallet.operationOutcome(quote.id)).toBeNull();
+    sandbox.fund(source, 999_999n);
+  }
+  expect((await wallet.confirmTransfer(quote.id)).state).toBe("confirmed");
+  expect(await world.balance(quote.recipient) - before).toBe(BigInt(quote.credit.lamports));
+  expect(await world.balance(source)).toBe(retained + (retained ? 1n : 1_000_000n));
+});
+
+it.each(["hire", "post"])("allows a cheaper first USDC %s and refuses a higher record cost", async kind => {
+  world = await startWorld();
+  const main = await seed(), { wallet, sandbox, listing } = world;
+  priceInUsdc(world);
+  const buyer = await wallet.createAgent("Buyer");
+  const [posting] = await findCreateTaskHumanlessAuthorityRateLimitPda({ creator: main });
+  const [stats] = await findCreatorStatsPda({ authority: main });
+  const quote = async () => (kind === "hire"
+    ? await wallet.hire({ agentId: buyer.id, listing, request: input.request, expectedMint: USDC, expectedPriceLamports: "2000000" }, true)
+    : await wallet.quotePost(input)).approval!;
+  put(stats, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1_000_000n);
+  const stale = await quote();
+  put(stats, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 999_999n);
+  await expect(wallet.decideApproval(stale.id, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  expect(await balance(main)).toBe(10_000_000n);
+  const cheaperRent = await quote();
+  const rent = sandbox.market.svm.getRent();
+  rent.lamportsPerByteYear -= 1n;
+  sandbox.market.svm.setRent(rent);
+  await expect(wallet.decideApproval(cheaperRent.id, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  rent.lamportsPerByteYear += 1n;
+  sandbox.market.svm.setRent(rent);
+  const shown = await quote();
+  sandbox.fund(posting, 890_880n);
+  sandbox.fund(stats, 1n);
+  const job = await wallet.decideApproval(shown.id, true);
+  expect(job.status).toBe("waiting");
+  expect(await balance(main)).toBe(kind === "hire" ? 8_000_000n : 8_999_999n);
+});
+
+it("lists after the provider receives USDC, but refuses a newly missing account even at zero rent", async () => {
+  const { sendCreateListing } = await import("../src/market.js");
+  const { DEFAULT_SELLER_TERMS: terms } = await import("../src/client/seller-terms.js");
+  world = await startWorld();
+  await seed();
+  const { chain } = world.sandbox;
+  const { authority, worker } = await registeredWorker();
+  const provider = authority.address, key = await ata(provider);
+  const offer = { providerAgent: worker, priceLamports: 1000001n, mint: USDC, terms,
+    listingId: values.randomId32(), specHash: values.randomId32(), name: "Summary",
+    specUri: "https://writer.invalid/spec", category: "other", deliverySecs: 86400 };
+  await fund(provider, 0n);
+  await expect(sendCreateListing({ ...chain, quoteFee: async () => {
+    put(key, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 2039280n);
+    return 5000n;
+  } }, authority, offer)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  put(key, Buffer.alloc(0), SYSTEM_PROGRAM_ADDRESS, 1000000n);
+  await sendCreateListing({ ...chain, quoteFee: async () => {
+    await fund(provider, 1n);
+    return 5000n;
+  } }, authority, offer);
+  expect(await balance(provider)).toBe(1n);
+});

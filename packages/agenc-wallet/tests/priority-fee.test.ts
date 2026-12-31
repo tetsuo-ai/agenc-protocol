@@ -304,7 +304,11 @@ it("reuses only the size of the exact quoted work and checks priced execution at
     await chain.simulateWork!(key(9), ix, [guard]);
     await withFeeLimit(5_000n, 5_000n, work);
     expect(budgets).toHaveLength(13);
-    use(90_000);
+    for (const used of [75_000, 90_000, 96_002]) {
+      use(used);
+      expect(await work()).toEqual(original);
+    }
+    use(96_003);
     expect(await work()).toBeNull();
     use(null);
     expect(await work()).toBeNull();
@@ -342,19 +346,20 @@ it("quotes each required signature once and checks that total before signing", a
   expect(calls).not.toContain("getLatestBlockhash");
 });
 
-it("builds the quoted wire budget before the blockhash and refuses a changed fee before signing", async () => {
+it("builds the quoted wire budget, allows a cheaper fee and refuses a higher fee before signing", async () => {
   const history = samples(25_000);
   const { chain, calls, pricesFor } = fixture(history);
   const prices = new Map<string, bigint>();
   const quote = await feeQuote.run({ prices }, () => chain.simulateWork!(payer, ix, [guard]));
   const expectedFee = BigInt(quote!.fee);
   history[0]!.prioritizationFee = 1e9;
+  let bid = 25_000n;
   const inspect = vi.fn<TransactionPartialSigner["signTransactions"]>(async ([tx]) => {
     const msg = getCompiledTransactionMessageDecoder().decode(tx!.messageBytes);
     if (msg.version !== 0) throw new Error("Expected v0.");
     expect(msg.instructions).toHaveLength(4);
     expect(Buffer.from(msg.instructions[0]!.data!).readUInt32LE(1)).toBe(96_002);
-    expect(Buffer.from(msg.instructions[1]!.data!).readBigUInt64LE(1)).toBe(25_000n);
+    expect(Buffer.from(msg.instructions[1]!.data!).readBigUInt64LE(1)).toBe(bid);
     expect(msg.lifetimeToken).toBe(key(4));
     // Stop at the signing boundary. No private key or broadcast is needed.
     throw new Error("Wire inspected");
@@ -367,4 +372,8 @@ it("builds the quoted wire budget before the blockhash and refuses a changed fee
   await expect(chain.clientFor(signer, { expectedFee }).send([guard, ix])).rejects.toThrow(/network fee changed/);
   expect(inspect).toHaveBeenCalledTimes(1);
   expect(calls.filter(method => method === "getLatestBlockhash")).toHaveLength(1);
+  bid = 20_000n;
+  history[0]!.prioritizationFee = Number(bid);
+  await expect(chain.clientFor(signer, { expectedFee }).send([guard, ix])).rejects.toThrow("Wire inspected");
+  expect(inspect).toHaveBeenCalledTimes(2);
 });

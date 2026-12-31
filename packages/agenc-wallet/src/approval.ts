@@ -42,7 +42,7 @@ import {
   getRecordTaskModerationInstructionDataDecoder,
   getTaskModerationSize,
 } from "@tetsuo-ai/marketplace-sdk";
-import { COMPUTE_MARGIN_PERCENT, MAX_PRIORITY_FEE_LAMPORTS, feeQuote, priorityAllowance, priorityFee, withFeeLimit, wireBudget } from "./priority-fee.js";
+import { COMPUTE_MARGIN_PERCENT, MAX_UNITS, MAX_PRIORITY_FEE_LAMPORTS, feeQuote, priorityAllowance, priorityFee, withFeeLimit, wireBudget } from "./priority-fee.js";
 import { currentApproval } from "./approved-send.js";
 import { APPROVAL_FEE_LAMPORTS } from "./network-fee.js";
 import { SYSTEM_PROGRAM_ADDRESS, type Chain } from "./chain.js";
@@ -220,7 +220,7 @@ export async function checkApprovalTransaction(
   const budget = expected.computeBudgetFor ? wireBudget(transaction) : null;
   if (expected.computeBudgetFor && !budget)
     throw new WalletError("NOT_AVAILABLE", "The moderator must include a compute limit and priority fee in its payment.");
-  if (budget && (!budget.computeUnitLimit || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS))
+  if (budget && (!budget.computeUnitLimit || budget.computeUnitLimit > MAX_UNITS || priorityFee(budget) > MAX_PRIORITY_FEE_LAMPORTS))
     refuse("the compute budget exceeds the approved terms");
   const instructions = budget ? message.instructions.slice(2) : message.instructions;
   if (instructions.length !== 1 && instructions.length !== 2) refuse("the wrong number of steps");
@@ -310,8 +310,10 @@ export async function checkApprovalTransaction(
     const wanted = await withFeeLimit(maximumFee, APPROVAL_FEE_LAMPORTS, () => currentApproval()?.posting
       ? expected.computeBudgetFor!(expected.payer, body, transaction)
       : expected.computeBudgetFor!(expected.payer, body));
-    if (budget.computeUnitLimit !== wanted.computeUnitLimit || budget.computeUnitPrice !== wanted.computeUnitPrice)
-      throw new WalletError("PRICE_CHANGED", "The moderator payment has a different network fee. Request a fresh payment.");
+    // The signed payment already has a fee ceiling. Its spare units can cover a different execution path.
+    const used = wanted.unitsConsumed ?? BigInt(wanted.computeUnitLimit);
+    if (used <= 0n || used > BigInt(budget.computeUnitLimit))
+      throw new WalletError("PRICE_CHANGED", "The moderator payment exceeds its compute limit. Request a fresh payment.");
   }
   return { transaction, depositLamports, feeLamports: APPROVAL_FEE_LAMPORTS + (budget ? priorityFee(budget) : 0n) };
 }

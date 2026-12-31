@@ -376,6 +376,7 @@ describe("fresh-claim funding shortfall", () => {
     const [spec] = await findTaskJobSpecPda({ task: TASK });
     const [record] = await findWorkerStatsPda({ worker: WORKER });
     const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+    const [delivery] = await findTaskSubmissionPda({ claim });
     const [book] = await facade.findTokenLedgerPda(TASK);
     const source = await facade.rewardAta(WALLET,mint);
     const currency = Buffer.alloc(82);
@@ -394,7 +395,7 @@ describe("fresh-claim funding shortfall", () => {
     }));
     const accounts = new Map<Address,Uint8Array>([
       [TASK, taskData(TaskStatus.Open,{rewardMint:mint,dependsOn:null,dependencyType:DependencyType.None})],
-      [book,ledger],[source,token],[mint,currency],[record,Buffer.alloc(0)],
+      [book,ledger],[source,token],[mint,currency],[record,Buffer.alloc(0)],[delivery,Buffer.alloc(0)],
       [spec,Uint8Array.from(getTaskJobSpecEncoder().encode({
         task:TASK,creator:CREATOR,jobSpecHash:digest.bytes,jobSpecUri:SPEC_URI,
         createdAt:1n,updatedAt:1n,bump:248,reserved:new Uint8Array(7),
@@ -409,35 +410,41 @@ describe("fresh-claim funding shortfall", () => {
     ctx.fetchUri = async () => Buffer.from(JSON.stringify({
       integrity:{algorithm:"sha256",canonicalization:"json-stable-v1",payloadHash:digest.hex},payload,
     }));
-    let recordPaid = 1000000n;
+    let recordPaid = 1000000n, deliveryPaid = 0n;
     let budget = 3160256n + 2790960n + FEE_HEADROOM_LAMPORTS;
-    ctx.getBalance = async key => key === WALLET ? budget : key === book ? 7094064n : key === record ? recordPaid : 0n;
+    ctx.getBalance = async key => key === WALLET ? budget : key === book ? 7094064n : key === record ? recordPaid : key === delivery ? deliveryPaid : 0n;
     ctx.getMinimumBalanceForRentExemption = async size => BigInt(size + 128)*6960n;
     ctx.readAccountInfo = async key => accounts.has(key) ? {
       executable:false, data:accounts.get(key)!, lamports:await ctx.getBalance!(key),
       owner:key === source || key === mint ? address(CLASSIC_TOKEN_PROGRAM) :
-        key === record ? PARENT : AGENC_COORDINATION_PROGRAM_ADDRESS,
+        key === record || key === delivery ? PARENT : AGENC_COORDINATION_PROGRAM_ADDRESS,
     } : null;
     const run = () => processCandidate(ctx,agent,{
       task:TASK,creator:CREATOR,rewardMint:mint,rewardAmount:REWARD,requiredCapabilities:1n,parentTask:null,
     });
     let mutate = () => {};
-    ctx.simulateWork = async () => {
-      mutate();
-      return {fee:"5350",baseFee:"5000",changes:[
-        {address:book,delta:"123456"},{address:WALLET,delta:"-3165606"},
-        {address:record,delta:"733040"},{address:claim,delta:"2303760"},
-      ]};
-    };
+    const preview = (fee = 5350n, rent = 733040n) => ({
+      fee: String(fee), baseFee: "5000", changes: [
+        {address:book,delta:"123456"},{address:WALLET,delta:String(-123456n - 2303760n - rent - fee)},
+        {address:record,delta:String(rent)},{address:claim,delta:"2303760"},
+      ],
+    });
+    ctx.simulateWork = async () => { mutate(); return preview(); };
     budget--;
     expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/ledger growth 123456/)});
     expect(events.find(row => row.event === "task.funding-short")).toMatchObject({shortfallLamports:"1"});
     budget++;
     mutate = () => { ledger[317] = 2; };
     expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/ledger changed/)});
-    mutate = () => { recordPaid--; };
-    expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/costs changed/)});
-    recordPaid++;
+    // A read can see different funding than the simulation. Neither a rent
+    // above the network minimum nor an unexplained debit can be authorized.
+    mutate = () => {};
+    for (const invalid of [preview(5350n, 1733041n), preview(5350n, -1n),
+      { ...preview(), fee: "5349" }]) {
+      ctx.simulateWork = async () => invalid;
+      expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/costs changed/)});
+    }
+    ctx.simulateWork = async () => { mutate(); return preview(); };
     mutate = () => { cap.maxSinglePaymentAmount = "419999"; };
     expect(await run()).toMatchObject({status:"skipped",reason:expect.stringMatching(/payment cap/)});
     cap.maxSinglePaymentAmount = "420000";
@@ -466,9 +473,28 @@ describe("fresh-claim funding shortfall", () => {
     beforeSigning = () => { ledger[317] = 3; };
     expect(await run()).toMatchObject({status:"claim-failed",reason:expect.stringMatching(/ledger changed/)});
     expect(send).not.toHaveBeenCalled();
+    // The wallet can reuse its first simulation. The final read must still catch a higher cost.
+    beforeSigning = () => { recordPaid--; };
+    expect(await run()).toMatchObject({status:"claim-failed",reason:expect.stringMatching(/claim costs changed/)});
+    recordPaid++;
     beforeSigning = () => {};
+    ctx.simulateTokenClaim = async () => preview(5351n);
+    expect(await run()).toMatchObject({status:"claim-failed",reason:expect.stringMatching(/fee changed/)});
+    ctx.simulateTokenClaim = async () => preview();
+    deliveryPaid = 1n;
+    beforeSigning = () => { deliveryPaid = 0n; };
+    expect(await run()).toMatchObject({status:"claim-failed",reason:expect.stringMatching(/delivery rent changed/)});
+    expect(send).not.toHaveBeenCalled();
+    beforeSigning = () => { deliveryPaid = 1n; };
     await run();
     expect(send).toHaveBeenCalledTimes(1);
+    beforeSigning = () => { recordPaid++; };
+    ctx.simulateTokenClaim = async () => preview(5349n, 733039n);
+    await run();
+    expect(send).toHaveBeenCalledTimes(2);
+    ctx.simulateTokenClaim = async () => preview(5349n, 733041n);
+    expect(await run()).toMatchObject({status:"claim-failed",reason:expect.stringMatching(/claim costs changed/)});
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
   it("skips a job it cannot fund as retryable, names the shortfall and sends nothing", async () => {

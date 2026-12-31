@@ -8,14 +8,19 @@ type Admission = NonNullable<EarnFundingQuote["serviceAdmission"]>;
 
 /** Every row the person approved, by lamports. The price row is set after the quote and is bound by the action. */
 export function sameFundingLamports(approved: Rows, fresh: Rows): boolean {
-  const keys = (rows: Rows) => Object.keys(rows).filter((key) => key !== "price").sort();
-  const names = keys(approved);
-  if (JSON.stringify(names) !== JSON.stringify(keys(fresh))) return false;
-  return names.every((key) => {
-    const a = (approved as unknown as Record<string, { lamports?: unknown; mint?:string } | undefined>)[key];
-    const b = (fresh as unknown as Record<string, { lamports?: unknown; mint?:string } | undefined>)[key];
-    return typeof a?.lamports === "string" && a.lamports === b?.lamports && a.mint === b.mint;
-  });
+  const keys = new Set([...Object.keys(approved), ...Object.keys(fresh)] as (keyof Rows)[]);
+  keys.delete("price");
+  for (const key of keys) {
+    const before = approved[key], now = fresh[key];
+    if (before && now && (before.mint !== now.mint || before.decimals !== now.decimals)) return false;
+    const was = BigInt(before?.lamports ?? "0"), is = BigInt(now?.lamports ?? "0");
+    if (key === "usdcAvailable" || key === "reclaimNow") {
+      if (is < was) return false;
+    } else if (key === "usdcAccountRent" || key === "firstClaimRecordRent" || key === "usdcFromMain" || key === "usdcShortfall") {
+      if (is > was) return false;
+    } else if (is !== was) return false;
+  }
+  return true;
 }
 
 /**
