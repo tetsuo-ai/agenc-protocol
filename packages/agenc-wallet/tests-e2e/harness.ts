@@ -141,6 +141,11 @@ export async function startWorld(options: {
     services: options.services ? options.services(sandbox.services, sandbox) : sandbox.services,
     prices: sandbox.prices,
     now: () => clock.now,
+    // Both clocks are manual. Advance them only when the wallet actually waits.
+    waitForCreation: async ms => {
+      clock.now += ms;
+      sandbox.advanceClock(Math.ceil(ms / 1000));
+    },
     ...(options.earn ? { earn: { ...(options.hostReady === false ? {} : { checkExecutionReady: async () => {} }), ...options.earn } } : {}),
     ...options.config,
   };

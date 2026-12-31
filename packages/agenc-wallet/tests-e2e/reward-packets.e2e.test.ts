@@ -24,7 +24,7 @@ import {
   getRewardMintEncoder,
   getTaskDecoder,
   identifyAgencCoordinationInstruction,
-  SURFACE_REVISION_OFFSET,
+  getProtocolConfigDecoder, getProtocolConfigEncoder, SURFACE_REVISION_OFFSET,
 } from "@tetsuo-ai/marketplace-sdk";
 import { seedProtocolConfig, type LocalMarketplace } from "@tetsuo-ai/marketplace-sdk/testing";
 import { createRpcChain, SYSTEM_PROGRAM_ADDRESS } from "../src/chain.js";
@@ -198,7 +198,7 @@ it.each(["approve", "ruling", "sandbox", "request"])(
     }
     const config = svm.getAccount(protocol);
     if (!config.exists) throw Error();
-    const stamp = Buffer.from(config.data);
+    const stamp = Buffer.from(getProtocolConfigEncoder().encode({ ...getProtocolConfigDecoder().decode(config.data), taskCreationCooldown: 1n }));
     stamp.writeUInt16LE(9, SURFACE_REVISION_OFFSET);
     put(protocol, stamp, market.programAddress);
     const addresses = [protocol, SYSTEM_PROGRAM_ADDRESS, SPL, USDC, treasury, await ata(treasury)];

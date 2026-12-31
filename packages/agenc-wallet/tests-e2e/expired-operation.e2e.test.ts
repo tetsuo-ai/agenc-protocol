@@ -979,3 +979,28 @@ it("restores a 0.1.45 post's publication reserve when funding is confirmed befor
   expect(state().jobs[job.id]!.phase).toBe("active");
   expect(held().sol).toBe(0n);
 });
+
+it("releases a failed funding hold while waiting for the fee after a lost reply", async () => {
+  const { net, start } = lossyWorld();
+  w = await start();
+  const agent = await w.wallet.createAgent("Buyer");
+  w.sandbox.fund(agent.address as Address, SOL);
+  await w.wallet.setPolicy(agent.id, { askAboveCents: 500, refill: REVIEW_ALLOWANCE });
+  net.drop = true;
+  const { job } = await w.wallet.hire({ agentId: agent.id, listing: w.listing, request: "One poem." });
+  const charge = () => state().agents[agent.id]!.jobSpends!.find(row => row.id === job.id)?.microcents;
+  const reserved = charge();
+  expect(held(agent.address).sol).toBeGreaterThan(0n);
+  net.drop = false;
+  net.failed = net.feeMissing = true;
+  await w.wallet.tick();
+  expect(held(agent.address).sol).toBe(0n);
+  expect(charge()).toBe(reserved);
+  await w.wallet.close();
+  w.wallet = await w.reopen();
+  expect(held(agent.address).sol).toBe(0n);
+  net.feeMissing = false;
+  await w.wallet.tick();
+  expect(charge()).toBe("50000");
+  expect(net.sends).toBe(1);
+});

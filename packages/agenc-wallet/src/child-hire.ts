@@ -626,14 +626,15 @@ export class ChildHires {
       (await values.canonicalJobSpecHash(job.jobSpec)).hex !== job.jobSpecHashHex
     )
       refuseChild("The supplier brief or its parent binding changed.");
-    const debit = BigInt(view.maxDebit.lamports);
+    const paid = BigInt(job.hireFees ?? 0);
+    const debit = BigInt(view.maxDebit.lamports) - paid;
     const available = await this.p.chain.getBalance(address(payer.address));
     const floor = await this.p.chain.getMinimumBalanceForRentExemption(0);
     if (
       !job.approvedCosts ||
       available <
         BigInt(job.priceLamports) +
-          BigInt(job.approvedCosts.total) +
+          (BigInt(job.approvedCosts.total) - paid) +
           floor +
           BigInt(view.reviewReserve.lamports)
     )

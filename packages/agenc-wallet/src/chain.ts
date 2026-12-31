@@ -26,6 +26,7 @@ import {
   type TransactionSigner,
 } from "@solana/kit";
 import {
+  AGENC_COORDINATION_ERROR__COOLDOWN_NOT_ELAPSED, AgencError, extractCustomProgramErrorCode,
   createMarketplaceClient,
   createRpcTransport,
   facade, findProtocolConfigPda,
@@ -154,7 +155,7 @@ export interface Chain {
   /** Distinguish a confirmed failure from a send never seen before verified expiry. */
   reviewSendOutcome?(receipt: PendingListingSend): Promise<ListingSendOutcome | "expired">;
   /** Actual fee and payer debit from a confirmed review receipt. */
-  reviewDebit?(signature: string, payer: Address): Promise<{ fee: bigint; debit: bigint } | null>;
+  reviewDebit?(signature: string, payer: Address): Promise<{ fee: bigint; debit: bigint; error?: unknown } | null>;
   listingSendOutcome?(receipt: PendingListingSend): Promise<ListingSendOutcome>;
   /**
    * True only on proof that the saved signed transaction never landed and can
@@ -740,7 +741,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     group.ready = (async () => {
       for (;;) {
         const at = connection.now();
-        if (at < now || at >= deadline || (at >= group.until && group.count >= posting())) break;
+        // The next creation cannot enter this group until funding confirms.
+        if (at < now || at >= deadline || (at >= group.until && (group.count >= posting() || signingRound.getStore()?.step === "request"))) break;
         await connection.sleep(Math.min(deadline - at, at < group.until ? group.until - at : 100));
       }
     })().finally(() => wake.delete(connection));
@@ -961,7 +963,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
       if (!tx?.meta || tx.transaction.signatures[0] !== signature ||
           tx.transaction.message.accountKeys[0]?.pubkey !== payer) return null;
       const debit = tx.meta.preBalances[0]! - tx.meta.postBalances[0]!;
-      return { fee: tx.meta.fee, debit: debit > 0n ? debit : 0n };
+      return { fee: tx.meta.fee, debit: debit > 0n ? debit : 0n, ...(tx.meta.err && { error: tx.meta.err }) };
     },
     workOutcome: reviewSendOutcome,
     automaticClaimOutcome: receipt => onOneConnection(async () => {
@@ -978,6 +980,12 @@ export function createRpcChain(options: RpcChainOptions): Chain {
         encoding:"base64", commitment:"confirmed", sigVerify:false, replaceRecentBlockhash:true,
         accounts:{addresses:[payer], encoding:"base64"},
       }).send();
+      // A pending debit adds a reservation simulation before signing. Keep a cooldown
+      // distinguishable from a low balance, just as in the compute estimate.
+      if (value.err !== null && extractCustomProgramErrorCode(value.err) === AGENC_COORDINATION_ERROR__COOLDOWN_NOT_ELAPSED)
+        throw new AgencError("The marketplace needs more time between transactions.", {
+          code: AGENC_COORDINATION_ERROR__COOLDOWN_NOT_ELAPSED, logs: value.logs ?? [],
+        });
       // Solana can return the confirmed replacement hash on this required
       // simulation. Reuse its lifetime only, never its simulated balance.
       const latest = value.replacementBlockhash;

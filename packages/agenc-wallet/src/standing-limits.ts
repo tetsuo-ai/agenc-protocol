@@ -263,11 +263,11 @@ export function depositReturns(quote: Pick<WorkerQuote, "flows" | "job">): boole
 /** An order as the wallet quoted it. */
 export interface OrderFacts { mint?: string; price: bigint; kept: bigint; cancellation: bigint; fees: bigint }
 
-export function orderFacts(job: Pick<JobRecord, "mint" | "priceLamports" | "approvedCosts">): OrderFacts {
+export function orderFacts(job: Pick<JobRecord, "mint" | "priceLamports" | "approvedCosts" | "hireFees">): OrderFacts {
   const costs = job.approvedCosts;
   if (!costs?.networkFees) throw new WalletError("NOT_AVAILABLE", "Refresh the quote to get the current costs.");
   return { ...(job.mint !== undefined && { mint: job.mint }), price: BigInt(job.priceLamports), kept: BigInt(costs.kept),
-    cancellation: BigInt(costs.cancellationRent ?? "0"), fees: BigInt(costs.networkFees) };
+    cancellation: BigInt(costs.cancellationRent ?? "0"), fees: BigInt(costs.networkFees) - BigInt(job.hireFees ?? 0) };
 }
 /** What `reserveJobSpend` needs to weigh an order by standing limits. `now`: the chain's clock in ms. */
 export interface OrderCheck { order: OrderFacts; rates: readonly number[]; now: number }

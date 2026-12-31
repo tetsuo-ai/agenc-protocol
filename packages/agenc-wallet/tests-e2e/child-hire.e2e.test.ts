@@ -39,6 +39,37 @@ it("refuses a USDC supplier before the seller can approve a SOL debit", async ()
   expect(await world.balance(seller.address)).toBe(before);
 });
 
+it("spaces a supplier hire after the selling agent posts a request", async () => {
+  const { grant, request, seller } = await parent();
+  const { wallet, clock } = world;
+  const post = await wallet.post({ agentId: seller.id, request: "Write about the sea.", reward: { usdCents: 50 } });
+  expect(post.job.status).toBe("waiting");
+  const ask = await wallet.childHires.request(grant, request);
+  const before = clock.now;
+  const child = await wallet.childHires.decide(grant.parentTask, ask.quote.id, true);
+  expect(child.phase).toBe("funded");
+  expect(clock.now - before).toBe(2_000);
+  expect(child.child.task).not.toBe(post.job.task);
+});
+
+it("returns a supplier quote only to its own approval when a cooldown took the fee", async () => {
+  const { grant, request, seller } = await parent();
+  const { wallet, clock, sandbox } = world;
+  await wallet.post({ agentId: seller.id, request: "Write about the wind.", reward: { usdCents: 50 } });
+  // This device has waited, but the marketplace clock is still on the same second.
+  clock.now += 3_000;
+  const ask = await wallet.childHires.request(grant, request);
+  const before = await world.balance(seller.address);
+  const again = await wallet.childHires.decide(grant.parentTask, ask.quote.id, true);
+  expect(again.phase).toBe("approval");
+  expect(before - await world.balance(seller.address)).toBe(5_000n);
+  await expect(wallet.decideApproval(ask.quote.id, true)).rejects.toThrow();
+  sandbox.market.svm.expireBlockhash();
+  const child = await wallet.childHires.decide(grant.parentTask, ask.quote.id, true);
+  expect(child.phase).toBe("funded");
+  expect(child.child.jobId).toBe(ask.child.jobId);
+});
+
 it("separates two escrows, recovers the same owner decision, imports only verified bytes and pays the child when the parent fails", async () => {
   const { grant, request: draft, seller, buyer, job } = await parent();
   const request = { ...draft, brief: "Supply the ﬁrst report…" };

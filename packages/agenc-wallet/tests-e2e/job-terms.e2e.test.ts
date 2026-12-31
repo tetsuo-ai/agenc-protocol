@@ -160,3 +160,68 @@ it("requires a new hire quote when the dollar cap can no longer cover the price"
   expect(await world.balance(wallet.mainAddress)).toBe(before);
   expect(await wallet.listJobs({}, true)).toHaveLength(0);
 });
+
+it("refuses an older SOL hire quote when a post has already paid for the first record", async () => {
+  world = await startWorld();
+  const { wallet, listing } = world;
+  const agent = await wallet.createAgent("Buyer");
+  const { approval } = await wallet.hire({ agentId: agent.id, listing, request: brief.request }, true);
+  expect(approval!.firstRecordRent).toBeDefined();
+  await approvedPost(wallet, brief);
+  const before = await world.balance(wallet.mainAddress);
+  await expect(wallet.decideApproval(approval!.id, true)).rejects.toMatchObject({ code: "PRICE_CHANGED" });
+  expect(await world.balance(wallet.mainAddress)).toBe(before);
+});
+
+it("does not repeat an elapsed creation pause after the computer clock went back", async () => {
+  world = await startWorld();
+  await approvedPost(world.wallet, brief);
+  await world.wallet.close();
+  world.clock.now -= 3_600_000;
+  world.sandbox.advanceClock(60);
+  world.wallet = await world.reopen();
+  const before = world.clock.now;
+  expect((await approvedPost(world.wallet, { ...brief, request: "Read a second poem." })).status).toBe("waiting");
+  expect(world.clock.now).toBe(before);
+});
+
+it("uses the chain's remaining pause when the local folder predates the last job", async () => {
+  world = await startWorld();
+  const { wallet, clock, dataDir } = world;
+  await approvedPost(wallet, brief);
+  await wallet.close();
+  const { cpSync } = await import("node:fs");
+  const old = dataDir + "-old";
+  cpSync(dataDir, old, { recursive: true });
+  world.wallet = await world.reopen();
+  await approvedPost(world.wallet, { ...brief, request: "Read another poem." });
+  await world.wallet.close();
+  world.wallet = await world.reopen({ dataDir: old });
+  const before = clock.now;
+  const job = await approvedPost(world.wallet, { ...brief, request: "Read a third poem." });
+  expect(job.status).toBe("waiting");
+  expect(clock.now - before).toBe(2_000);
+});
+
+it.each([-3600, 1])("resumes a scheduled creation when only the chain saw 63 seconds pass (computer elapsed %i s)", async seconds => {
+  world = await startWorld();
+  const { getProtocolConfigDecoder, getProtocolConfigEncoder, findProtocolConfigPda } = await import("@tetsuo-ai/marketplace-sdk");
+  const [address] = await findProtocolConfigPda();
+  const { svm } = world.sandbox.market;
+  const config = svm.getAccount(address);
+  if (!config.exists) throw Error("Missing settings");
+  svm.setAccount({ ...config, data: getProtocolConfigEncoder().encode({
+    ...getProtocolConfigDecoder().decode(config.data), taskCreationCooldown: 61n,
+  }) });
+  await approvedPost(world.wallet, brief);
+  const next = await approvedPost(world.wallet, { ...brief, request: "Read a second poem." });
+  expect(next.status).toBe("starting");
+  await world.wallet.close();
+  world.clock.now += seconds * 1000;
+  world.sandbox.advanceClock(63);
+  const before = world.clock.now;
+  world.wallet = await world.reopen();
+  await world.wallet.tick();
+  expect((await world.wallet.getJob(next.id, true)).status).toBe("waiting");
+  expect(world.clock.now).toBe(before);
+});

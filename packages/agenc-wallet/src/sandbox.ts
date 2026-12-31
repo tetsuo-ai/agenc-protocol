@@ -351,6 +351,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     const config = getProtocolConfigDecoder().decode(Uint8Array.from(account.data));
     const data = getProtocolConfigEncoder().encode({
       ...config,
+      taskCreationCooldown: 1n,
       protocolFeeBps: SANDBOX_PROTOCOL_FEE_BPS,
       minAgentStake: SANDBOX_MIN_AGENT_STAKE,
       // The practice marketplace's own reviewers: the keys that may rule on a
@@ -461,7 +462,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
     const { slot, unixTimestamp } = svm.getClock();
     final.set(signature, state === "failed" ? { signature, state } : { signature, state, slot: Number(slot), at: Number(unixTimestamp) * 1000 });
   };
-  const debits = new Map<string, { payer: Address; fee: bigint; debit: bigint }>();
+  const debits = new Map<string, { payer: Address; fee: bigint; debit: bigint; error?: unknown }>();
   const base = market.transport;
   const rewardLookupTable = options.rewardLookupTable && Object.freeze({ ...options.rewardLookupTable });
   const transport: Transport = {
@@ -501,7 +502,7 @@ export async function startSandbox(options: StartSandboxOptions = {}): Promise<S
             at: Date.now(), failed: true, externalSender: null });
         }
         if (signal) {
-          debits.set(signature, { payer, fee, debit: fee });
+          debits.set(signature, { payer, fee, debit: fee, error });
           failedReviewSends.add(signature);
           failedWorkSends.add(signature);
         }

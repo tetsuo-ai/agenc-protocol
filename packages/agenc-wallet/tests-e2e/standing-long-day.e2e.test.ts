@@ -76,7 +76,7 @@ it.each([1, 2, 3, 4])("chance %i", async seed => {
     live = world!.wallet = await world!.reopen({ dataDir, earn, chain: lineOf(running, world!.sandbox.chain) });
   };
   /** Time goes by, and nothing signed before can land any more. */
-  const later = async (passes = 3) => { for (let i = 0; i < passes; i++) { world!.sandbox.market.svm.expireBlockhash(); world!.clock.now += 100_000; shift += 100_000; await live!.tick(); } };
+  const later = async (passes = 3) => { for (let i = 0; i < passes; i++) { world!.sandbox.market.svm.expireBlockhash(); world!.sandbox.advanceClock(100); world!.clock.now += 100_000; shift += 100_000; await live!.tick(); } };
   const story: string[] = [];
   const step = async (what: string, work: () => Promise<unknown>) => {
     const at = chance() < 1 / 3 ? pick<Cut>(["unsigned", "signed", "landed"]) : null;
@@ -164,7 +164,7 @@ it.each([1, 2, 3, 4])("chance %i", async seed => {
     await later();
     await look();
   }
-  for (let i = 0; i < 4; i++) { world.clock.now += 3_600_000; shift += 3_600_000; await live.tick(); }
+  for (let i = 0; i < 4; i++) { world.sandbox.advanceClock(3600); world.clock.now += 3_600_000; shift += 3_600_000; await live.tick(); }
   await check("at the end");
   const rest = await Promise.all([...orders].filter(([, row]) => !["paid", "refunded", "failed"].includes(row.status)).map(async ([jobId]) => { const job = await live!.getJob(jobId, true); return `${job.kind} ${job.status}: ${job.statusText} ${job.error ?? ""}`; }));
   expect({ hand, rest }, story.join("\n")).toEqual({ hand: null, rest: [] });

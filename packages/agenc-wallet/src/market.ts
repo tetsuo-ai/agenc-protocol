@@ -545,28 +545,24 @@ async function jobDeposits(
   // The marketplace keeps one record per paying wallet of how often it posts:
   // made, and kept, on that wallet's first job of either kind.
   const [rateLimit] = await findCreateTaskHumanlessAuthorityRateLimitPda({ creator: payer });
-  let firstRecordRent = 0n;
-  if (tokenTask) {
-    const rate = await read(rateLimit);
-    const space = getAuthorityRateLimitSize();
-    if (rate?.owner === AGENC_COORDINATION_PROGRAM_ADDRESS) {
-      if (rate.data.length !== space || !startsWith(Uint8Array.from(rate.data), getAuthorityRateLimitDiscriminatorBytes()) ||
-          getAuthorityRateLimitDecoder().decode(rate.data).authority !== payer || (rate.lamports ?? 0n) < await rent(space))
-        throw new WalletError("NETWORK", "The posting record could not be verified.");
-    } else {
-      firstRecordRent = await facade.initializationRent(rate, space, minimum);
-      total += firstRecordRent;
-      kept += firstRecordRent;
-    }
-  } else if ((await chain.readAccountInfo(rateLimit))?.owner !== AGENC_COORDINATION_PROGRAM_ADDRESS) {
-    const once = await rent(getAuthorityRateLimitSize());
-    total += once;
-    kept += once;
-    firstRecordRent = once;
+  const rate = tokenTask ? await read(rateLimit) : await chain.readAccountInfo(rateLimit);
+  const space = getAuthorityRateLimitSize();
+  let firstRecordRent = 0n, lastTaskCreated: number | undefined;
+  if (rate?.owner === AGENC_COORDINATION_PROGRAM_ADDRESS) {
+    if (rate.data.length !== space || !startsWith(Uint8Array.from(rate.data), getAuthorityRateLimitDiscriminatorBytes()))
+      throw new WalletError("NETWORK", "The posting record could not be verified.");
+    const record = getAuthorityRateLimitDecoder().decode(rate.data);
+    if (record.authority !== payer || (tokenTask && (rate.lamports ?? 0n) < await rent(space)))
+      throw new WalletError("NETWORK", "The posting record could not be verified.");
+    lastTaskCreated = Number(record.lastTaskCreated);
+  } else {
+    firstRecordRent = tokenTask ? await facade.initializationRent(rate, space, minimum) : await rent(space);
+    total += firstRecordRent;
+    kept += firstRecordRent;
   }
   const cancellationRent = await creatorRecordCost(chain, payer, rent, !!tokenTask);
   const networkFees = jobNetworkFees(chain);
-  return { ...(tokenTask && { creationRent: [taskRent, escrowRent, hireRent, validationRent, firstRecordRent] }),
+  return { ...(lastTaskCreated !== undefined && { lastTaskCreated }), ...(tokenTask && { creationRent: [taskRent, escrowRent, hireRent, validationRent, firstRecordRent] }),
     publication: { payer, approval: String(approvalRent + approvalFeeLimit(chain)), activate: String(jobSpecRent + chain.transferFeeLamports) },
     total: total + cancellationRent + networkFees, kept: kept + cancellationRent, networkFees, cancellationRent, moderationFee: approvalFeeLimit(chain), ...(firstRecordRent > 0n && { firstRecordRent }) };
 }

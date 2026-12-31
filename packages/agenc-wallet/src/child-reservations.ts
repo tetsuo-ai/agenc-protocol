@@ -7,7 +7,7 @@ import { reservedLamports } from "./child-hire-store.js";
 import type { JobRecord, StateStore } from "./store.js";
 
 export function pendingFunding(job: JobRecord, payer: Address) {
-  return job.fundingPayer === payer && job.hireLastValidBlockHeight && job.signatures.hire ? job.approvedCosts : undefined;
+  return !job.hireFailed && job.fundingPayer === payer && job.hireLastValidBlockHeight && job.signatures.hire ? job.approvedCosts : undefined;
 }
 
 /** Count the maximum unconfirmed debit even if a newer balance already reflects it.
@@ -18,7 +18,7 @@ export function pendingDebit(store: StateStore, payer: Address, ownJob?: string)
     if (job.id === ownJob) continue;
     const funding = pendingFunding(job, payer);
     if (funding) {
-      sol += BigInt(funding.total);
+      sol += BigInt(funding.total) - BigInt(job.hireFees ?? 0);
       if (job.mint) usdc += BigInt(job.priceLamports);
       else sol += BigInt(job.priceLamports);
     }

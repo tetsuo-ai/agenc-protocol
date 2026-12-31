@@ -153,6 +153,7 @@ describe("a restored wallet that waits for its owner's word", () => {
     expect(await mine(paid.task)).toBe("delivered");
     net.away = false;
     world!.clock.now += 61_000;
+    world!.sandbox.advanceClock(61);
     expect([await mine(paid.task), await mine(waiting.task)]).toEqual(["paid", "delivered"]);
     expect(await again.businessStatus()).toMatchObject({ requiresConsent: true });
     expect(net.sends).toBe(before);

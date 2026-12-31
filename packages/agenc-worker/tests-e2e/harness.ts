@@ -73,7 +73,7 @@ export async function seedProtocolConfig(
     bump,
     multisigThreshold: 0,
     multisigOwnersLen: 0,
-    taskCreationCooldown: 0n,
+    taskCreationCooldown: 1n,
     maxTasksPer24h: 0,
     disputeInitiationCooldown: 0n,
     maxDisputesPer24h: 0,

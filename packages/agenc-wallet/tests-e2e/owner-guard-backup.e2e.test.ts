@@ -96,6 +96,7 @@ describe("a backup behind the owner's lock", () => {
     for (let pass = 0; pass < 4; pass += 1) {
       await it.wallet.tick();
       it.world.clock.now += 60_000;
+      it.world.sandbox.advanceClock(60);
     }
     expect(orders).toBe(1);
     expect((await it.owner.call("jobs.get", { jobId: placed.job.id })).job.status).toBe("waiting");

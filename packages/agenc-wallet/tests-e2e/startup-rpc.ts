@@ -44,6 +44,7 @@ export function vmRpc(svm: LiteSVM) {
   let fault: "fee" | "compute" | undefined;
   const probes: (Trace & { replace: boolean; reserve: boolean })[] = [];
   const sends: (Trace & { signedUnits: number; bytes: number; sha256: string; keys: Address[]; signature: string })[] = [];
+  const failures = new Map<string, unknown>();
   const receipts = new Map<string, unknown>();
   const errors: unknown[] = [];
   function respond({ method, params }: Request) {
@@ -92,7 +93,7 @@ export function vmRpc(svm: LiteSVM) {
       return { context, value: { blockhash: svm.latestBlockhash(), lastValidBlockHeight: 200 } };
     if (method === "getSignatureStatuses")
       return { context, value: (params[0] as string[]).map(sig =>
-        receipts.has(sig) ? { err: null, confirmationStatus: "confirmed" } : null) };
+        receipts.has(sig) ? { err: failures.get(sig) ?? null, confirmationStatus: "confirmed" } : null) };
     if (method === "getSignaturesForAddress")
       return sends.filter(s => s.keys.includes(params[0] as Address)).reverse().map(({ signature }) => ({ signature, err: null }));
     if (method === "getTransaction") return receipts.get(String(params[0])) ?? null;
@@ -155,11 +156,21 @@ export function vmRpc(svm: LiteSVM) {
     // Independent check of the signed wire, including setup operations for
     // which the client only performs a provisional compute estimate.
     const signed = svm.simulateTransaction(tx);
-    if (!("postAccounts" in signed)) throw Error(signed.meta().logs().join("\n"));
+    // A race can pass preflight and fail on chain. Keep its actual signature, fee and program error.
+    if (!("postAccounts" in signed) && !signed.meta().logs().some(line => line.includes("CooldownNotElapsed")))
+      throw Error(signed.meta().logs().join("\n"));
     const signedUnits = Number(signed.meta().computeUnitsConsumed());
     const outcome = svm.sendTransaction(tx);
-    if ("err" in outcome) throw Error(outcome.meta().logs().join("\n"));
     const signature = getSignatureFromTransaction(tx);
+    if ("err" in outcome) {
+      const problem = outcome.err();
+      if (typeof problem === "number" || !("index" in problem) || !("err" in problem)) throw Error("Unexpected VM failure");
+      const kind = problem.err();
+      if (typeof kind === "number" || !("code" in kind) || kind.code !== 6152) throw Error(outcome.meta().logs().join("\n"));
+      failures.set(signature, { InstructionError: [problem.index, { Custom: kind.code }] });
+      svm.expireBlockhash();
+    }
+    const meta = "err" in outcome ? outcome.meta() : outcome;
     const postBalances = keys.map(balance);
     const fee = feePaid(postBalances);
     const instructions = msg.instructions.map(ix => ({
@@ -168,17 +179,17 @@ export function vmRpc(svm: LiteSVM) {
     }));
     receipts.set(signature, {
       transaction: { signatures: [signature], message: { accountKeys: keys.map(pubkey => ({ pubkey })), instructions } },
-      meta: { err: null, fee, preBalances, postBalances, logMessages: outcome.logs() },
+      meta: { err: failures.get(signature) ?? null, fee, preBalances, postBalances, logMessages: meta.logs() },
     });
     sends.push({
       tx, signedUnits, bytes: wire.length, sha256: createHash("sha256").update(wire).digest("hex"),
-      units: Number(outcome.computeUnitsConsumed()), fee, keys, signature, preBalances, postBalances,
+      units: Number(meta.computeUnitsConsumed()), fee, keys, signature, preBalances, postBalances,
     });
     return signature;
   }
 
   return {
-    respond, probes, sends, reads, errors,
+    respond, probes, sends, reads, errors, failures,
     get attempts() { return attempts; },
     get requests() { return requests; },
     get reserveUnits() { return reserveUnits; },

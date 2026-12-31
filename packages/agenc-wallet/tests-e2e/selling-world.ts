@@ -75,7 +75,7 @@ export async function sellingWorld({ work = { kinds: ["service"] }, offer: input
   const onOffer = async (address = listing) => (await readListing(sandbox.chain, address as Address))!.state === ListingState.Active;
 
   const buyer = await AgencWallet.open({ dataDir: mkdtempSync(path.join(tmpdir(), "buyer-")), unlockSecret: randomBytes(32), chain: sandbox.chain, services: sandbox.services,
-    prices: sandbox.prices, now: () => clock.now });
+    prices: sandbox.prices, now: () => clock.now, waitForCreation: async ms => later(ms / 1000) });
   running.unshift({ stop: () => buyer.close() });
   sandbox.fund(buyer.mainAddress, 5n * SOL);
   const payer = await buyer.createAgent("Buyer");

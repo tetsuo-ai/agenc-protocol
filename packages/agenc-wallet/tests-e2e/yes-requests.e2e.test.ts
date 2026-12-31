@@ -10,6 +10,7 @@ import {
   lamports, partiallySignTransaction, type Address,
 } from "@solana/kit";
 import {
+  AgencError, getAuthorityRateLimitEncoder, getProtocolConfigDecoder, getProtocolConfigEncoder,
   facade, findClaimPda, findCreateTaskHumanlessAuthorityRateLimitPda, findCreatorStatsPda, findProtocolConfigPda, findTaskJobSpecPda,
   findTaskModerationPda, findTaskSubmissionPda, getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction, getTaskDiscriminatorBytes, getTaskModerationDiscriminatorBytes, getTaskJobSpecDecoder, values,
 } from "@tetsuo-ai/marketplace-sdk";
@@ -79,6 +80,11 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
     { ...row, listing: fixture.listing, name: "Salt report", mint: USDC, priceLamports: 2_000_000n, operatorFeeBps: 100, operator: fixture.operator, specHashHex: values.bytesToHex(fixture.listingSpecHash) },
     { ...row, listing: poem, name: "Salt poem", priceLamports: 30_000_000n, operatorFeeBps: 0, operator: null, specHashHex: values.bytesToHex(specHash) }];
   if (chainClock) svm.withBlockhashCheck(false);
+  const origin = Date.now(), initial = svm.getClock().unixTimestamp;
+  const clock = { ahead: 0, now: () => Date.now(), waits: [] as number[], pause: async (ms: number) => {
+    if (pace) await pace.sleep(ms);
+    else clock.ahead += ms;
+  } };
   const rpc = vmRpc(svm), asked: Asked[] = [], context = () => ({ slot: Number(svm.getClock().slot) });
   /** What others ask on this connection is not the wallet's. */
   let rejectUnits = 0, exhaust: boolean | undefined, said: { err: unknown; logs: string[] } | undefined;
@@ -109,6 +115,17 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
         await onRequest?.(entry);
         await timing?.request(entry.method);
       }
+      // This VM has no ticking clock. Follow the same elapsed time as the wallet and the wire.
+      const current = svm.getClock();
+      const elapsed = Math.floor((clock.now() + clock.ahead - origin) / 1000);
+      if (current.unixTimestamp < initial + BigInt(elapsed)) {
+        current.unixTimestamp = initial + BigInt(elapsed);
+        svm.setClock(current);
+      }
+      if (request.method === "sendTransaction" && rpc.failures.size) {
+        const signature = getSignatureFromTransaction(getTransactionDecoder().decode(Buffer.from(String(keys), "base64")));
+        if (rpc.failures.has(signature)) return { jsonrpc: "2.0", id: request.id, result: signature } as never;
+      }
       if (expired && request.method === "sendTransaction")
         return { jsonrpc: "2.0", id: request.id, error: { code: -32002, message: "Blockhash not found", data: { err: "BlockhashNotFound", logs: [] } } } as never;
       if (request.method === "sendTransaction" && rejectUnits > 0) {
@@ -137,9 +154,11 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
       const request = payload as Parameters<typeof rpc.respond>[0];
       return { jsonrpc: "2.0", id: request.id, result: rpc.respond(request) } as never;
     } });
-  const dataDir = mkdtempSync(join(tmpdir(), "yes-requests-")), clock = { ahead: 0 };
+  const dataDir = mkdtempSync(join(tmpdir(), "yes-requests-"));
   const secret = randomBytes(32);
-  const open = () => AgencWallet.open({ dataDir, unlockSecret: Buffer.from(secret), chain, prices: pythPrice(chain), now: () => Date.now() + clock.ahead, services: { ...sandbox.services,
+  const open = () => AgencWallet.open({ dataDir, unlockSecret: Buffer.from(secret), chain, prices: pythPrice(chain),
+    waitForCreation: async ms => { clock.waits.push(ms); await clock.pause(ms); },
+    now: () => clock.now() + clock.ahead, services: { ...sandbox.services,
     trustedModerators: async () => [moderator.address],
     async postChangeRequest(...args) {
       await timing?.request("postNote");
@@ -201,7 +220,7 @@ async function market(receipt?: { signature: string; final: boolean }, timing?: 
   });
   const journal = () => JSON.parse(readFileSync(join(dataDir, "state.json"), "utf8")) as WalletState;
   const held = () => pendingDebit({ state: journal() } as StateStore, main);
-  return { ...fixture, held, journal, restart, disconnect: () => { disconnected = true; }, chain, sends: rpc.sends, refuse: (n: number, meter?: boolean, reply?: typeof said) => { rejectUnits = n; exhaust = meter; said = reply; }, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
+  return { ...fixture, failures: rpc.failures, held, journal, restart, disconnect: () => { disconnected = true; }, chain, sends: rpc.sends, refuse: (n: number, meter?: boolean, reply?: typeof said) => { rejectUnits = n; exhaust = meter; said = reply; }, wallet, main, agentId, asked, clock, yes, hire, deliver, sent: () => rpc.sends.length, on: (check?: typeof onRequest) => { onRequest = check; } };
 }
 
 /** The blockhash, fee and final account batches now start together. Never
@@ -633,12 +652,14 @@ it("checks the same delivery again when the node refused the payment for units",
   expect(sends.length - before).toBe(1);
   expect(wireBudget(sends.at(-1)!.tx)?.computeUnitLimit).toBe(1_400_000);
 });
-it("answers each funding signature once and starts a second purchase before the first confirms", async () => {
-  const { wallet, on, sent } = await market();
+it("answers each funding signature once and waits for the first confirmation before the second creation", async () => {
+  const { wallet, on, sent, journal, clock } = await market();
   const post = async (request: string) => (await wallet.quotePost({ request, reward: { usdCents: 50 } })).approval!;
   // Pay for the shared posting record once.
   await wallet.decideApproval((await post("A short poem about the hills.")).id, true);
   const a = await post("Write about the sea."), b = await post("Write about the moon.");
+  const now = Date.now();
+  clock.now = () => now;
   const submissions: string[] = [];
   wallet.on(e => { if (e.type === "job" && e.submitted) submissions.push(e.submitted.id); });
   let unblock!: () => void, polling!: () => void;
@@ -650,8 +671,9 @@ it("answers each funding signature once and starts a second purchase before the 
   await firstLook;
   const second = wallet.decideApproval(b.id, true);
   try {
-    await expect.poll(() => sent() - before, { timeout: 1500 }).toBe(2);
-    expect(submissions).toEqual([a.id, b.id]);
+    await expect.poll(() => journal().jobs[b.jobId]?.phase).toBe("hiring");
+    expect(sent() - before).toBe(1);
+    expect(submissions).toEqual([a.id]);
   } finally {
     unblock();
     await Promise.allSettled([first, second]);
@@ -659,8 +681,8 @@ it("answers each funding signature once and starts a second purchase before the 
   expect((await first).status).toBe("waiting");
   expect((await second).status).toBe("waiting");
   expect(submissions).toEqual([a.id, b.id]);
+  expect(clock.waits.at(-1)).toBe(2_000);
 });
-
 
 it.each([[1, false, 1], [2, true, 2]] as const)("limits a loader refusal to one extra attempt only at the ceiling (%i)", async (count, meter, attempts) => {
   const { wallet, hire, refuse, sends, yes, held, restart } = await market();
@@ -988,15 +1010,17 @@ async function postingList(size: number, own: boolean, delay = false, blockMs = 
         }, options);
       }
     }
-    const limit = new Queue({ ...rpcLimitFor(own ? "rpc.invalid" : "marketplace.agenc.tech"), now: () => now, sleep });
+    const limit = new Queue({ ...(size === 5 ? {ratePerSecond: Infinity, burst: 8} : rpcLimitFor(own ? "rpc.invalid" : "marketplace.agenc.tech")), now: () => now, sleep });
     const sent = new Map<string, number>();
+    // Five quick replies can put two creations in the same second.
+    const latency = size === 5 ? 25 : 150;
     const f: Awaited<ReturnType<typeof market>> = await market(undefined, {
-      async request() { await sleep(150); },
+      async request() { await sleep(latency); },
       reply(method, keys, result) {
-        if (method === "sendTransaction") sent.set(String(result), now - 150);
+        if (method === "sendTransaction") sent.set(String(result), now - latency);
         if (method === "getSignatureStatuses") {
           const { value } = result as { value: unknown[] };
-          for (const [i, key] of (keys as string[]).entries()) if (now - (sent.get(key) ?? 0) < 1300) value[i] = null;
+          for (const [i, key] of (keys as string[]).entries()) if (now - (sent.get(key) ?? 0) < (size === 5 ? 50 : 1300)) value[i] = null;
         }
       },
     }, limit, chainClock);
@@ -1057,13 +1081,23 @@ async function postingList(size: number, own: boolean, delay = false, blockMs = 
     expect(f.svm.getBalance(f.main)).toBe(before - deposits - f.sends.reduce((sum, send) => sum + BigInt(send.fee), 0n));
     expect(f.held()).toEqual({ sol: 0n, usdc: 0n });
     if (delay) expect([...delayed.values()]).toEqual(["hire", "approval", "activate"]);
-    else expect(calls).toBeLessThanOrEqual(size === 1 ? 20 : 14 * size);
+    else {
+      // Only a stale signing look needs a separate revision check on the paced connection.
+      // No post needs a separate read for the cooldown.
+      const [protocol] = await findProtocolConfigPda();
+      const separate = f.asked.filter(q => q.keys.length === 1 && q.keys[0] === protocol);
+      expect(separate.length).toBeLessThanOrEqual(own ? 0 : size / 2);
+      // A pair no longer shares a funding poll. With only eight accounts per call the
+      // next steps also miss batched reads. Keep the ordinary personal RPC budget.
+      const perPost = own && size !== 5 ? 14 : 16;
+      expect(calls).toBeLessThanOrEqual(size === 1 ? 20 : perPost * size + separate.length);
+    }
     expect(counts.getTransaction ?? 0).toBe(0);
     if (!own) expect(f.asked.filter(q => q.method === "getMultipleAccounts").every(q => q.keys.length <= 8)).toBe(true);
   } finally { clearInterval(tick); clock.mockRestore(); }
 }
 
-it.each([[1, true], [12, true], [12, false], [54, true], [54, false]] as const)(
+it.each([[1, true], [5, true], [12, true], [12, false], [54, true], [54, false]] as const)(
   "counts the Solana calls for %i requests (own %s)", (size, own) => postingList(size, own));
 it("posts all twelve when three signed sends age in the queue", () => postingList(12, false, true));
 it("posts 54 over AgenC with a block every 200 ms", () => postingList(54, false, false, 200));
@@ -1235,4 +1269,298 @@ it("keeps a funding signature when NETWORK comes from the connection after hando
   const job = f.journal().jobs[q.jobId]!;
   expect(job.hireTransaction).toBe(handed[0]!.keys[0]);
   expect(f.held().sol).toBeGreaterThan(0n);
+});
+
+async function creationWorld() {
+  const f = await market();
+  const start = Date.now();
+  f.clock.now = () => start;
+  return f;
+}
+
+type CreationWorld = Awaited<ReturnType<typeof market>>;
+async function poem(f: CreationWorld, word: string, token = false) {
+  return (await f.wallet.quotePost({ request: `Write a poem about ${word}.`, reward: token ? parseUsdc("1.00")! : { usdCents: 50 } })).approval!;
+}
+
+// The same wallet just created a different task on another device. Only the authority record is shared.
+async function otherDevice(f: CreationWorld, every = false, payer = f.main) {
+  const [key, bump] = await findCreateTaskHumanlessAuthorityRateLimitPda({ creator: payer });
+  const put = () => {
+    const data = getAuthorityRateLimitEncoder().encode({ authority: payer, bump, lastTaskCreated: f.svm.getClock().unixTimestamp,
+      lastDisputeInitiated: 0n, taskCount24h: 1, disputeCount24h: 0, rateLimitWindowStart: 0n });
+    const space = BigInt(data.length);
+    f.svm.setAccount({ address: key, data, space, programAddress: f.sandbox.market.programAddress,
+      executable: false, lamports: lamports(f.svm.minimumBalanceForRentExemption(space)) });
+  };
+  put();
+  if (every) f.on(({ method }) => { if (method === "sendTransaction") put(); });
+}
+
+function taskCount(f: CreationWorld) {
+  const addresses = new Set(f.sends.flatMap(s => s.keys));
+  return [...addresses].filter(key => {
+    const row = f.svm.getAccount(key);
+    return row.exists && getTaskDiscriminatorBytes().every((byte, i) => byte === row.data[i]);
+  }).length;
+}
+
+it.each(["SOL", "USDC", "hire", "contest"])("spaces two main balance creations approved together (%s)", async kind => {
+  const f = await creationWorld();
+  const a = await poem(f, "wind", kind === "USDC" || kind === "hire");
+  const b = kind === "hire" ? await f.hire("SOL")
+    : kind === "contest" ? (await f.wallet.quotePost({ request: "Enter a poem about rain.", reward: { lamports: "90000001" },
+        deadline: Number(f.svm.getClock().unixTimestamp) + 900, contestEntries: 3, reviewWindowSecs: 60 })).approval!
+    : await poem(f, "rain", kind === "USDC");
+  const jobs = await Promise.all([a, b].map(q => f.wallet.decideApproval(q.id, true)));
+  expect(jobs.map(j => j.status), jobs.map(j => j.statusText).join(" ")).toEqual(["waiting", "waiting"]);
+  expect(f.clock.waits).toEqual([2_000]);
+  expect(f.failures.size).toBe(0);
+  expect(taskCount(f)).toBe(2);
+  expect(f.sends).toHaveLength(6);
+});
+
+it.each(["chain", "sizing", "preflight"])("recovers a creation cooldown during %s and spends only the quoted fees", async where => {
+  const f = await creationWorld();
+  if (where === "sizing") delete f.chain.prepareSigning;
+  if (where === "preflight") f.refuse(1, false, { err: { InstructionError: [2, { Custom: 6152 }] }, logs: [] });
+  else await otherDevice(f);
+  const q = await poem(f, "salt", true), before = f.svm.getBalance(f.main)!;
+  const job = await f.wallet.decideApproval(q.id, true);
+  expect(job.status, job.statusText).toBe("waiting");
+  expect(f.clock.waits).toHaveLength(1);
+  expect(f.failures.size).toBe(where === "chain" ? 1 : 0);
+  expect(f.sends).toHaveLength(where === "chain" ? 4 : 3);
+  expect(f.sends.filter(s => f.failures.has(s.signature)).map(s => s.fee)).toEqual(where === "chain" ? [10_200] : []);
+  expect(taskCount(f)).toBe(1);
+  const fees = f.sends.reduce((n, s) => n + BigInt(s.fee), 0n);
+  expect(fees).toBeLessThanOrEqual(BigInt(q.networkFees!.lamports));
+  const deposits = BigInt(q.total!.lamports) - BigInt(q.networkFees!.lamports) - BigInt(q.cancellationRent!.lamports);
+  expect(before - f.svm.getBalance(f.main)!).toBe(fees + deposits);
+  expect(await f.balance(f.main)).toBe(9_000_000n);
+  expect(f.sends.every(s => s.keys.includes(address(job.task!)))).toBe(true);
+  expect(new Set(f.sends.map(s => s.signature)).size).toBe(f.sends.length);
+  expect(f.held()).toEqual({ sol: 0n, usdc: 0n });
+  expect((await f.wallet.decideApproval(q.id, true)).task).toBe(job.task);
+});
+
+it("recovers a failed creation receipt across a restart and waits for a successful absence check", async () => {
+  const f = await creationWorld();
+  await otherDevice(f);
+  const q = await poem(f, "fall", true);
+  const debit = f.chain.reviewDebit!;
+  f.chain.reviewDebit = async () => null;
+  await f.wallet.decideApproval(q.id, true);
+  expect(f.failures.size).toBe(1);
+  const task = f.journal().jobs[q.jobId]!.task!;
+  f.chain.reviewDebit = debit;
+  const wallet = await f.restart();
+  f.on(({ method, keys }) => { if (keys.includes(task) && method.startsWith("get")) throw Error("Account unavailable"); });
+  await wallet.tick();
+  expect(f.sends).toHaveLength(1);
+  f.on();
+  f.clock.ahead += 5_000;
+  await wallet.tick();
+  expect((await wallet.getJob(q.jobId, true)).status).toBe("waiting");
+  expect(f.sends).toHaveLength(4);
+  expect(f.sends.every(s => s.keys.includes(address(task)))).toBe(true);
+  expect(f.journal().jobs[q.jobId]?.hireFees).toBe("10200");
+  expect(taskCount(f)).toBe(1);
+});
+
+it("keeps the creation fee for two attempts inside the original quote", async () => {
+  const f = await creationWorld();
+  await otherDevice(f);
+  Object.defineProperty(f.chain, "transferFeeLamports", { value: 17_000n });
+  const q = await poem(f, "sea", true);
+  expect((await f.wallet.decideApproval(q.id, true)).status).toBe("waiting");
+  expect(f.sends[0]!.fee).toBe(10_200);
+  expect(f.sends[1]!.fee).toBeLessThanOrEqual(6_800);
+  expect(f.sends).toHaveLength(4);
+  expect(taskCount(f)).toBe(1);
+});
+
+it("returns a creation to the owner when the lost fee used its whole allowance", async () => {
+  const f = await creationWorld();
+  await otherDevice(f);
+  Object.defineProperty(f.chain, "transferFeeLamports", { value: 10_200n });
+  const q = await poem(f, "sand", true);
+  const job = await f.wallet.decideApproval(q.id, true);
+  expect(job.status).toBe("needs_approval");
+  expect(f.journal().approvals[q.id]?.status).toBe("pending");
+  expect(f.failures.size).toBe(1);
+  expect(f.sends).toHaveLength(1);
+  expect(f.held()).toEqual({ sol: 0n, usdc: 0n });
+  expect(taskCount(f)).toBe(0);
+  expect((await f.wallet.decideApproval(q.id, true)).status).toBe("waiting");
+  expect(taskCount(f)).toBe(1);
+});
+
+it.each([true, false])("stops a creation after three cooldowns and reports the cost (sent %s)", async sent => {
+  const f = await creationWorld();
+  if (sent) await otherDevice(f, true);
+  else {
+    f.clock.pause = async ms => { f.svm.expireBlockhash(); f.clock.ahead += ms; };
+    f.refuse(4, false, { err: { InstructionError: [2, { Custom: 6152 }] }, logs: [] });
+  }
+  const q = await poem(f, "earth", true);
+  const job = await f.wallet.decideApproval(q.id, true);
+  expect(f.asked.filter(a => a.method === "sendTransaction")).toHaveLength(3);
+  expect(job.status).toBe("failed");
+  expect(job.statusText).toContain(sent ? "0.0000306 SOL" : "Nothing was spent.");
+  expect(f.sends).toHaveLength(sent ? 3 : 0);
+  expect(taskCount(f)).toBe(0);
+});
+
+it("keeps a creation pause out of Approve and pay and another payer's post", async () => {
+  const f = await creationWorld(), { wallet, agentId } = f;
+  const job = await wallet.decideApproval((await f.hire("SOL")).id, true);
+  expect(f.journal().jobs[job.id]!.payer).toBe("main");
+  const agent = address(f.journal().agents[agentId]!.address);
+  f.sandbox.fund(agent, 2_000_000_000n);
+  await wallet.setPolicy(agentId, { askAboveCents: 500, refill: { enabled: false, topUpToCents: 0, perDayCents: 2000 } });
+  await f.deliver(job.task as Address, true);
+  await wallet.getJob(job.id, true);
+  const { quote } = await wallet.reviewRecord(job.id, undefined, { termsOnly: true });
+  const shown = await ownerShown(wallet, job.id, quote!);
+  const q = await poem(f, "cliffs");
+  let waiting!: () => void, resume!: () => void;
+  const started = new Promise<void>(resolve => { waiting = resolve; }), gate = new Promise<void>(resolve => { resume = resolve; });
+  const pause = f.clock.pause;
+  f.clock.pause = async ms => { waiting(); await gate; await pause(ms); };
+  const pending = wallet.decideApproval(q.id, true);
+  try {
+    await Promise.race([started, pending.then(() => { throw Error("No pause"); })]);
+    expect((await wallet.approveJob(job.id, undefined, true, undefined, quote!.id, undefined, undefined, shown)).status).toBe("paid");
+    expect((await wallet.post({ agentId, request: "Write about the shore.", reward: { usdCents: 50 } })).job.status).toBe("waiting");
+    expect(f.clock.waits).toHaveLength(1);
+  } finally { resume(); await pending; }
+  expect((await pending).status).toBe("waiting");
+});
+
+it("uses the remaining configured creation pause and schedules long waits across restart", async () => {
+  const f = await creationWorld();
+  const [pda] = await findProtocolConfigPda();
+  const account = f.svm.getAccount(pda);
+  if (!account.exists) throw Error("Missing settings");
+  const settings = getProtocolConfigDecoder().decode(account.data);
+  expect(settings.taskCreationCooldown).toBe(1n);
+  const change = (seconds: bigint) => f.svm.setAccount({ ...account, address: pda,
+    data: getProtocolConfigEncoder().encode({ ...settings, taskCreationCooldown: seconds }) });
+  change(4n);
+  await f.wallet.decideApproval((await poem(f, "snow")).id, true);
+  f.clock.ahead += 1_500;
+  const b = await poem(f, "ice");
+  expect((await f.wallet.decideApproval(b.id, true)).status).toBe("waiting");
+  expect(f.clock.waits[0]).toBeGreaterThan(2_500);
+  expect(f.clock.waits[0]).toBeLessThanOrEqual(3_500);
+  change(61n);
+  const c = await poem(f, "mist");
+  expect((await f.wallet.decideApproval(c.id, true)).status).toBe("starting");
+  expect(f.clock.waits).toHaveLength(1);
+  expect(f.journal().jobs[c.jobId]!.hireRetryAt).toBeGreaterThan(f.clock.now() + f.clock.ahead + 60_000);
+  f.clock.ahead += 63_000;
+  const reopened = await f.restart();
+  await reopened.tick();
+  expect((await reopened.getJob(c.jobId, true)).status).toBe("waiting");
+});
+
+it("checks a creation quote again after the pause", async () => {
+  const f = await creationWorld();
+  await otherDevice(f);
+  const q = await poem(f, "thunder", true);
+  f.clock.pause = async () => { f.clock.ahead = 1_800_001; };
+  const job = await f.wallet.decideApproval(q.id, true);
+  expect(job.statusText).toMatch(/expired/);
+  expect(job.statusText).not.toContain("Nothing was spent.");
+  expect(f.sends).toHaveLength(1);
+});
+
+it("checks the agent's daily limit again after a creation cooldown", async () => {
+  const f = await creationWorld(), { agentId, wallet } = f;
+  const agent = address(f.journal().agents[agentId]!.address);
+  f.sandbox.fund(agent, 2_000_000_000n);
+  await otherDevice(f, false, agent);
+  const policy = (perDayCents: number) => wallet.setPolicy(agentId, { askAboveCents: 500, refill: { enabled: false, topUpToCents: 0, perDayCents } });
+  await policy(2000);
+  f.clock.pause = async ms => { f.clock.ahead += ms; await policy(1); };
+  const { job } = await wallet.post({ agentId, request: "Write about the wind.", reward: { usdCents: 50 } });
+  expect(job.status).toBe("needs_approval");
+  expect(f.sends).toHaveLength(0);
+});
+
+it("says a USDC request never arrived when sizing stops without a signature", async () => {
+  const f = await creationWorld();
+  delete f.chain.prepareSigning;
+  f.chain.quoteFee = async () => { throw new AgencError("No reply"); };
+  const q = await poem(f, "clouds", true);
+  const job = await f.wallet.decideApproval(q.id, true);
+  expect(job.statusText).toBe("The request did not reach the marketplace. Nothing was spent.");
+  expect(f.sends).toHaveLength(0);
+});
+
+it("charges an agent once for a lost creation and reserves only the rest for the job", async () => {
+  const f = await creationWorld(), { agentId, wallet } = f;
+  const agent = address(f.journal().agents[agentId]!.address);
+  f.sandbox.fund(agent, 2_000_000_000n);
+  await otherDevice(f, false, agent);
+  const { approval } = await wallet.post({ agentId, request: "Write about the waves.", reward: { usdCents: 50 }, askOwner: true });
+  const result = await wallet.decideApproval(approval!.id, true);
+  expect(result.status).toBe("waiting");
+  const spend = f.journal().agents[agentId]!.jobSpends!;
+  const { microcents } = await import("../src/job-money.js");
+  const firstFee = BigInt(f.sends[0]!.fee);
+  const rate = f.journal().approvals[approval!.id]!.quoteRate!;
+  expect(firstFee).toBe(10_200n);
+  expect(spend.find(row => row.id === f.sends[0]!.signature)?.microcents).toBe(String(microcents(firstFee, rate)));
+  expect(spend.find(row => row.id === result.id)?.microcents).toBe(String(microcents(BigInt(approval!.total!.lamports) - firstFee, rate)));
+  expect(taskCount(f)).toBe(1);
+});
+
+it("retries a free cooldown in the balance simulation while an earlier post still holds funds", async () => {
+  let resume!: () => void, ready!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const held = new Promise<void>(resolve => { ready = resolve; });
+  const timing = networkClock();
+  timing.request = async method => { if (method === "attest") { ready(); await gate; } };
+  const f = await market(undefined, timing);
+  const now = Date.now();
+  f.clock.now = () => now;
+  const first = f.wallet.decideApproval((await poem(f, "valleys")).id, true);
+  try {
+    await Promise.race([held, first.then(() => { throw Error("No funds held"); })]);
+    expect(f.held().sol).toBeGreaterThan(0n);
+    // The local pause has passed, but another device just created a different task.
+    f.clock.ahead += 3_000;
+    f.sandbox.advanceClock(3);
+    await otherDevice(f);
+    const second = await poem(f, "peaks");
+    f.clock.pause = async ms => {
+      f.clock.ahead += ms;
+      f.sandbox.advanceClock(ms / 1000);
+      resume();
+    };
+    const job = await f.wallet.decideApproval(second.id, true);
+    expect(job.status).toBe("waiting");
+    expect(f.clock.waits).toEqual([2_000]);
+    expect(f.failures.size).toBe(0);
+  } finally { resume(); await first; }
+  expect(taskCount(f)).toBe(2);
+  expect(f.sent()).toBe(6);
+});
+
+it("charges a repeated signature once on a stale node", async () => {
+  const f = await creationWorld();
+  await otherDevice(f, true);
+  const old = vi.spyOn(f.svm, "expireBlockhash").mockImplementation(() => {});
+  try {
+    const before = f.svm.getBalance(f.main)!;
+    const job = await f.wallet.decideApproval((await poem(f, "sun", true)).id, true);
+    expect(f.asked.filter(q => q.method === "sendTransaction")).toHaveLength(3);
+    expect(f.failures.size).toBe(1);
+    expect(job.status).toBe("failed");
+    expect(job.statusText).toContain("0.0000102 SOL");
+    expect(before - f.svm.getBalance(f.main)!).toBe(10_200n);
+    expect(taskCount(f)).toBe(0);
+  } finally { old.mockRestore(); }
 });

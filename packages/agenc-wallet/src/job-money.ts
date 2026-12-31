@@ -11,7 +11,7 @@ import type { AgentRecord, JobRecord, WalletState } from "./store.js";
 
 export type JobDeposits = { publication?: JobRecord["publication"]; creationRent?: bigint[]; total: bigint; kept: bigint; networkFees: bigint; cancellationRent: bigint;
   /** Part of `kept`: the paying wallet's marketplace record, made and kept on its first job only. */
-  firstRecordRent?: bigint; moderationFee?: bigint };
+  firstRecordRent?: bigint; moderationFee?: bigint; lastTaskCreated?: number };
 const SINGLE_SIGNATURE_STEPS = 4n;
 export const JOB_BASE_FEES = SINGLE_SIGNATURE_STEPS * BASE_FEE_LAMPORTS + APPROVAL_FEE_LAMPORTS;
 export function jobNetworkFees(chain: Chain): bigint {

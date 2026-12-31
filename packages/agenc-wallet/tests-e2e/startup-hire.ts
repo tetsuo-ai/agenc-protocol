@@ -32,7 +32,7 @@ export async function startupHire() {
   }
   const config = svm.getAccount(protocol);
   if (!config.exists) throw Error("Missing protocol");
-  const stamp = Buffer.from(config.data);
+  const stamp = Buffer.from(getProtocolConfigEncoder().encode({ ...getProtocolConfigDecoder().decode(config.data), taskCreationCooldown: 1n }));
   stamp.writeUInt16LE(9, SURFACE_REVISION_OFFSET);
   put(protocol, stamp, market.programAddress);
   function setTreasury(next: Address, protocolFeeBps = 100) {

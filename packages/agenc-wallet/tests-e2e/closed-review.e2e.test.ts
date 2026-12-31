@@ -50,6 +50,7 @@ it.each(["collaborative", "no fixed deadline"] as const)("recovers the %s claim 
     const data = Uint8Array.from(raw.data);
     data.set(getTaskEncoder().encode({ ...getTaskDecoder().decode(data), status: TaskStatus.Completed }));
     svm.setAccount({ ...raw, data } as never);
+    advanceClock(2); // The SDK creates the child directly, after the parent has finished.
     await client.send([await facade.createDependentTask({ ...terms, deadline: 0n, parentTask, dependencyType: 1 })]);
   } else {
     await client.send([await facade.createTask(terms)]);

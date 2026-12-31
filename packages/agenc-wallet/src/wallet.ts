@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { boundPostPayees, type BoundPost } from "./bound-post.js";
 import { contactText, parseContact } from "./client/public-contact.js";
 import { MarketContacts } from "./market-contacts.js";
@@ -84,6 +85,7 @@ import {
   getSignatureFromTransaction, getTransactionDecoder, createNoopSigner, address, type Address, type Instruction, type KeyPairSigner, type Signature, type TransactionSigner } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS, facade, findHireRatingPda,
+  AGENC_COORDINATION_ERROR__COOLDOWN_NOT_ELAPSED, extractCustomProgramErrorCode,
   AgencError, failedTokenPayment, TokenPaymentShortfall, type SendOptions,
   SubmissionStatus,
   TaskStatus,
@@ -331,6 +333,7 @@ const APPROVAL_SETTLE_MS = 120_000;
 const HIRE_RECONCILE_GRACE_MS = 150_000;
 /** A hire the network was too busy to take is sent again at most this many times. */
 const HIRE_BUSY_RETRIES = 8;
+const CREATION_TRIES = 3;
 /** A hired job that cannot be posted is refunded after this long. */
 const POSTING_GIVE_UP_MS = 30 * 60_000;
 
@@ -877,6 +880,8 @@ export interface WalletConfig {
   listingRelay?: typeof fetch;
   earn?: EarnOptions;
   now?: () => number;
+  /** Tests with a manual clock advance it here instead of sleeping. */
+  waitForCreation?: (ms: number) => Promise<void>;
   /**
    * Milliseconds that only run forward, for what a changed clock must not move. Default: since this computer started, sleep
    * included. Where a test gives `now` its time passes here too, unless it gives this as well.
@@ -1021,7 +1026,31 @@ function hasPendingPurchase(job: JobRecord | undefined): boolean {
   return !!job?.postingSend || (job?.phase === "hiring" && !!job.signatures.hire);
 }
 
-/** A program rejection is final. A network error is retryable only before signing. */
+/** Only after proof that these bytes cannot fund the job. Keep its task address. */
+function clearCreationSend(job: JobRecord) {
+  job.hireAttemptAt = null;
+  delete job.signatures.hire;
+  delete job.hireFailed;
+  delete job.fundingPayer;
+  delete job.hireLastValidBlockHeight;
+  delete job.hireTransaction;
+}
+
+/** Bids and disputes can give the same answer. Only a task creation belongs here. */
+function creationCooldown(error: unknown, unsigned = false): boolean {
+  let link = error, code: number | null = null;
+  for (let depth = 0; link && typeof link === "object" && depth < 16; depth++) {
+    // An adapter can wrap a signed failure. Do not treat it as a free simulation.
+    if (unsigned && "signature" in link && link.signature != null) return false;
+    const { context, logs, cause } = link as { context?: { err?: unknown }; logs?: string[]; cause?: unknown };
+    code ??= link instanceof AgencError && link.code !== null ? link.code :
+      extractCustomProgramErrorCode(context?.err ?? link, Array.isArray(logs) ? logs : []);
+    link = cause;
+  }
+  return (!unsigned || link == null) && code === AGENC_COORDINATION_ERROR__COOLDOWN_NOT_ELAPSED;
+}
+
+/** Outside a creation cooldown a program rejection is final. */
 function creationFailure(error: unknown, signed?: string): "refused" | "failed" | "unknown" {
   if (error instanceof AgencError && error.code !== null) return "failed";
   if (signed) return "unknown";
@@ -1063,60 +1092,29 @@ function refusedBeforeSending(error: unknown, what: "order" | "request"): string
   return error.code === null ? didNotReachMarketplace(what) : `The marketplace did not accept the ${what}. Nothing was spent.`;
 }
 
-function hireFailureText(
-  error: unknown,
-  what: "order" | "request" = "order",
-  usdcPayer?: string,
-): { code: "PRICE_CHANGED" | "NOT_ENOUGH_MONEY" | "NOT_AVAILABLE"; message: string } {
-  if (usdcPayer) {
-    if (error instanceof TokenPaymentShortfall) {
+function hireFailureText(error: unknown, what: "order" | "request", usdcPayer?: string, signed = false): string {
+  if (!signed) {
+    if (usdcPayer && error instanceof TokenPaymentShortfall) {
       const missing = error.shortfall ? `${error.shortfall.display} more` : "more USDC";
-      return { code: "NOT_ENOUGH_MONEY", message: `${usdcPayer} needs ${missing} for the reward. Fees and rent use SOL.` };
+      return `${usdcPayer} needs ${missing} for the reward. Fees and rent use SOL.`;
     }
-    if (error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY")
-      return { code: "NOT_ENOUGH_MONEY", message: error.message };
-    if (error instanceof AgencError && failedTokenPayment(error) === "reward")
-      return { code: "NOT_ENOUGH_MONEY", message: `${usdcPayer} had too little USDC for the reward. A SOL fee may apply. Review a new quote.` };
-    if (assertionFailed(error))
-      return { code: "PRICE_CHANGED", message: "The quoted terms changed. A SOL fee may apply. Review a new quote." };
-    return { code: "NOT_AVAILABLE", message: `The marketplace refused the ${what}. A SOL fee may apply. Check the job and balances before retrying.` };
+    if (error instanceof WalletError && error.code === "NOT_ENOUGH_MONEY") return error.message;
+    if (isNetworkTrouble(error)) return what === "order"
+      ? "The network was too busy to place the order. Nothing was spent."
+      : "The network was too busy to post the request. Nothing was spent.";
+    return refusedBeforeSending(error, what);
   }
-  if (isNetworkTrouble(error)) {
-    return {
-      code: "NOT_AVAILABLE",
-      message:
-        what === "order"
-          ? "The network was too busy to place the order. Nothing was spent."
-          : "The network was too busy to post the request. Nothing was spent.",
-    };
-  }
-  const name = error instanceof AgencError ? (error.errorName ?? "") : "";
-  const text = error instanceof Error ? error.message : String(error);
-  if (what === "order" && assertionFailed(error)) {
-    return { code: "PRICE_CHANGED", message: "The quoted fee or deposit changed. The hire price stayed in your balance. Request a fresh quote. A network fee may apply." };
-  }
-  if (/Price|Version|ListingChanged|Mismatch/i.test(name)) {
-    return {
-      code: "PRICE_CHANGED",
-      message: "The listing terms changed. The hire price stayed in your balance. Request a fresh quote. A network fee may apply.",
-    };
-  }
-  if (/insufficient (funds|lamports)|InsufficientFunds/i.test(`${name} ${text}`)) {
-    return {
-      code: "NOT_ENOUGH_MONEY",
-      message:
-        what === "order"
-          ? "There was not enough money to place the order. Nothing was spent."
-          : "There was not enough money to post the request. Nothing was spent.",
-    };
-  }
-  return {
-    code: "NOT_AVAILABLE",
-    message:
-      what === "order"
-        ? "The marketplace did not accept the order. Nothing was spent."
-        : "The marketplace did not accept the request. Nothing was spent.",
-  };
+  if (usdcPayer && error instanceof AgencError && failedTokenPayment(error) === "reward")
+    return `${usdcPayer} had too little USDC for the reward. A SOL fee may apply. Review a new quote.`;
+  if (usdcPayer && assertionFailed(error))
+    return "The quoted terms changed. A SOL fee may apply. Review a new quote.";
+  if (what === "order" && assertionFailed(error))
+    return "The quoted fee or deposit changed. The hire price stayed in your balance. Request a fresh quote. A network fee may apply.";
+  if (error instanceof AgencError && /Price|Version|ListingChanged|Mismatch/i.test(error.errorName ?? ""))
+    return "The listing terms changed. The hire price stayed in your balance. Request a fresh quote. A network fee may apply.";
+  return usdcPayer
+    ? `The marketplace did not accept the ${what}. A SOL fee may apply. Review a new quote.`
+    : "The marketplace refused the transaction. A network fee may apply. Review a new quote.";
 }
 
 /**
@@ -1503,7 +1501,8 @@ export class AgencWallet {
         ownerGuard: location.ownerGuard === true,
       });
       const config = { ...(await configure()), dataDir: location.dataDir, unlockSecret: location.unlockSecret, ownerGuard: location.ownerGuard === true };
-      if (!vault.has(MAIN_KEY)) await vault.create(MAIN_KEY);
+      const reopening = vault.has(MAIN_KEY);
+      if (!reopening) await vault.create(MAIN_KEY);
       if (location.ownerGuard && !vault.has(STAGING_KEY)) await vault.create(STAGING_KEY);
       const store = StateStore.open(path.join(config.dataDir, "state.json"), (config.now ?? Date.now)());
       // 0.1.45 journaled signatures before dispatch but did not record what they hold.
@@ -1562,6 +1561,10 @@ export class AgencWallet {
       unwatch = config.chain.network === "mainnet"
         ? watchPaidClaims(config.dataDir, Object.keys(store.state.agents), config.parentExecutions, store.state.businessRecovery?.requiresConsent) : undefined;
       const wallet = new AgencWallet(config, vault, store, () => { unwatch?.(); releaseLock(); }, unwatch);
+      if (reopening) {
+        wallet.#creationBoot.set(main, null);
+        for (const agent of Object.values(store.state.agents)) wallet.#creationBoot.set(agent.address, null);
+      }
       // A seller has a review receipt but no buyer job. Until both amounts are known,
       // pendingDebit blocks this payer. The usual receipt pass retries after an outage.
       const disputes = Object.entries(store.state.reviewIntents ?? {}).filter(([, intent]) =>
@@ -4311,7 +4314,7 @@ export class AgencWallet {
           !(error instanceof WalletError) || error.code !== "NOT_ENOUGH_MONEY") throw error;
       return funding("main");
     });
-    const { protocolFeeBps } = await readProtocolConfig(look), chainNow = await look.clusterTime();
+    const { protocolFeeBps } = await this.#orderConfig(look, deposits), chainNow = await look.clusterTime();
     if (payer !== preferred || deposits.short) record.phase = "needs_approval";
     if (!record.terms || record.terms.deadline <= chainNow) {
       throw new WalletError("NOT_AVAILABLE", "The delivery deadline has passed. Choose a new deadline.");
@@ -5014,6 +5017,11 @@ export class AgencWallet {
       if (entry !== undefined && entry.phase === "needs_approval") {
         entry.phase = "cleared";
         entry.ownerApproved = true;
+        if (entry.hireCooldowns) {
+          entry.hireRetries = 1; // Even a new approval must check the same task address.
+          delete entry.hireCooldowns;
+          delete entry.hireFees;
+        }
         entry.payer = payer;
         entry.updatedAt = this.#now();
       }
@@ -5022,7 +5030,7 @@ export class AgencWallet {
     this.#emit({ type: "approval", approvalId });
     this.#emit({ type: "overview" });
     await this.#advance(jobId, true, false, undefined, false, undefined, { look: look.chain, before });
-    if (this.ownerGuard && this.#jobRecord(jobId).phase === "needs_approval")
+    if (this.ownerGuard && this.#jobRecord(jobId).phase === "needs_approval" && !this.#jobRecord(jobId).hireFees)
       throw new WalletError("NOT_ENOUGH_MONEY", "The agent's balance is too low. Fund it and approve this quote again.");
     this.#emit({ type: "job", jobId });
     return this.#jobView(this.#jobRecord(jobId), true);
@@ -5194,7 +5202,7 @@ export class AgencWallet {
     // Only a limit the buyer gave is a dollar bound. Without one the quoted lamports and expiry bind.
     // A contest keeps its exact dollar total: its approval may include a stated overage of the daily allowance.
     checkPriceLimit(BigInt(job.priceLamports), job.terms?.contest ? job.maxPriceCents : buyerPriceLimit(job), rate, job.mint);
-    const { protocolFeeBps } = await readProtocolConfig(chain);
+    const { protocolFeeBps } = await this.#orderConfig(chain, deposits);
     // A payment to a record can reduce the shortfall. The rent schedule stays fixed.
     if (job.mint === USDC && (await readHireRent(chain)).hex !== quote.rentTerms)
       throw new WalletError("PRICE_CHANGED", "The account rent changed. Request a new quote.");
@@ -5225,11 +5233,15 @@ export class AgencWallet {
       }
     }
     // The card lists posting and cancellation separately. A saving on one cannot cover a rise in the other.
+    // Two simultaneous first quotes can both include the same wallet record. Only the first creation pays for it.
+    // Check the exact SOL quote at the yes. Only funding an already approved job can use this saving.
+    const saved = job.phase === "hiring" && job.approvalId && !job.mint && deposits.firstRecordRent === undefined
+      ? BigInt(this.#store.state.approvals[job.approvalId]?.firstRecordRent ?? 0) : 0n;
     const fits = (current: bigint, shown: bigint) => job.mint === USDC ? current <= shown : current === shown;
     if (quote.networkFees !== deposits.networkFees.toString() || quote.protocolFeeBps !== protocolFeeBps ||
         !quote.cancellationRent || !fits(deposits.cancellationRent, BigInt(quote.cancellationRent)) ||
-        !fits(deposits.kept - deposits.cancellationRent, BigInt(quote.kept) - BigInt(quote.cancellationRent)) ||
-        !fits(deposits.total, BigInt(quote.total))) {
+        !fits(deposits.kept - deposits.cancellationRent, BigInt(quote.kept) - BigInt(quote.cancellationRent) - saved) ||
+        !fits(deposits.total, BigInt(quote.total) - saved)) {
       throw new WalletError("PRICE_CHANGED", "The deposit or fees changed. Request a new quote.");
     }
     return rate!;
@@ -5237,7 +5249,15 @@ export class AgencWallet {
 
   /** Last check under the payer lock, before the write-ahead send marker. */
   async #authorizeCreation(job: JobRecord, deposits: JobDeposits, look: OrderLook): Promise<boolean> {
+    const payer = this.#authority(job);
+    const resuming = this.#creationBoot.get(payer) === null;
     const rate = await this.#checkJobQuote(job, deposits, look);
+    // On a resumed send the signing look may be the first fresh clock reading.
+    const wait = resuming && this.#creationWait(payer);
+    if (wait) {
+      this.#patchJob(job.id, entry => { entry.hireRetryAt = this.#now() + wait.left; });
+      return false;
+    }
     if (job.terms?.contest) {
       const saved = this.#store.state.approvals[job.approvalId!];
       if (!saved?.quoteRate || rate > saved.quoteRate) throw new WalletError("PRICE_CHANGED", "The dollar total changed. Request a new contest quote.");
@@ -5248,7 +5268,7 @@ export class AgencWallet {
     }
     // The daily allowance is in dollars: count this purchase at the higher of the quote's rate and the current one.
     const chargeRate = allowanceRate(job.ownerApproved ? rate : this.#priceOut(rate), this.#store.state.approvals[job.approvalId ?? ""]?.quoteRate);
-    const { charge, price } = jobSpend(job, jobCosts(deposits).extra, chargeRate, this.#paysHires(job.agentId));
+    const { charge, price } = jobSpend(job, jobCosts(deposits).extra - BigInt(job.hireFees ?? 0), chargeRate, this.#paysHires(job.agentId));
     const limits = this.#agentRecord(job.agentId).standing && { order: orderFacts(job), rates: [rate, chargeRate],
       now: (await this.#readTrackingClock(true, look.chain)).seconds * 1000 };
     if (!job.ownerApproved) await this.#knowDay();
@@ -5320,6 +5340,39 @@ export class AgencWallet {
     if (decisionExpiry !== undefined) return contestSigner(signer, decisionExpiry, this.#now);
     return job.terms?.contest && ["cleared", "hiring", "hired"].includes(job.phase)
       ? contestSigner(signer, job.approvedCosts?.expiresAt ?? 0, this.#now) : signer;
+  }
+
+  #creationPauseMs?: number;
+
+  // A reopened wallet can have an older journal or a different computer clock.
+  // Its first order reads both chain timestamps in the same batch as the deposits.
+  readonly #creationBoot = new Map<string, number | null>();
+
+  async #orderConfig(look: Chain, deposits: JobDeposits) {
+    const config = await readProtocolConfig(look);
+    // The program compares whole seconds. Leave a second for its clock to catch up.
+    this.#creationPauseMs = (Number(config.taskCreationCooldown ?? 1n) + 1) * 1000;
+    const payer = deposits.publication?.payer;
+    const start = payer ? this.#creationBoot.get(payer) : undefined;
+    if (payer && start !== undefined && (start === null || start > this.#boot())) {
+      if (deposits.lastTaskCreated === undefined) this.#creationBoot.delete(payer);
+      else {
+        const elapsed = Math.max(0, await look.clusterTime() - deposits.lastTaskCreated);
+        this.#creationBoot.set(payer, this.#boot() - elapsed * 1000);
+      }
+    }
+    return config;
+  }
+
+  #authority(job: JobRecord): Address {
+    return job.payer === "main" ? this.mainAddress : (job.fundingPayer ?? this.#agentRecord(job.agentId).address) as Address;
+  }
+
+  #noteCreation(draft: WalletState, job: JobRecord) {
+    const key = this.#authority(job);
+    const pauseMs = this.#creationPauseMs ?? draft.lastCreation?.[key]?.pauseMs ?? 2_000;
+    (draft.lastCreation ??= {})[key] = { at: this.#now(), pauseMs };
+    this.#creationBoot.set(key, this.#boot());
   }
 
   #payerLock(job: JobRecord): string {
@@ -5515,7 +5568,10 @@ export class AgencWallet {
       const child = childForJob(draft, job);
       if (child) child.view.phase = "failed";
       job.phase = "failed";
-      job.error = message;
+      const paid = BigInt(job.hireFees ?? 0);
+      job.error = paid && job.hiredAt === null
+        ? `${message.replace(" Nothing was spent.", "")} The refused tries cost ${solText(paid)} in network fees.`
+        : message;
     });
     this.#emit({ type: "overview" });
   }
@@ -5651,11 +5707,7 @@ export class AgencWallet {
       if (signature && (!lastValidBlockHeight || !job.hireTransaction || !this.#chain.sendNeverDispatched?.(signature) ||
           !await this.#chain.sendNeverLands?.({ signature, lastValidBlockHeight, signedTransaction: job.hireTransaction }, job.task as Address))) return false;
       this.#patchJob(job.id, entry => {
-        delete entry.signatures.hire;
-        delete entry.fundingPayer;
-        delete entry.hireLastValidBlockHeight;
-        delete entry.hireTransaction;
-        entry.hireAttemptAt = null;
+        clearCreationSend(entry);
         // Force a fresh task absence check, including after a restart.
         entry.hireRetries = (entry.hireRetries ?? 0) + 1;
       }, false);
@@ -5746,6 +5798,8 @@ export class AgencWallet {
             if (before.phase === "done") await this.#stepTidy(before, !!child || away, observed === "owner" && step === 0, later);
             return;
           }
+          if (before.phase === "hiring" && before.ownerApproved && (before.hireCooldowns || before.hireRetryAt !== undefined) &&
+              !(child && this.#store.state.businessRecovery?.requiresConsent)) fundContest = true;
           if (child && !fundContest && ["cleared", "hiring"].includes(before.phase)) {
             if (before.phase === "hiring" && before.hireAttemptAt !== null) {
               await this.#reconcileCreation(before, () => this.#childLanded(before), "order");
@@ -5836,6 +5890,7 @@ export class AgencWallet {
     if (!checks || !this.#chain.prepareSigning || job.terms?.contest || childForJob(this.#store.state, job)) return;
     // A speculative balance read would expire in the payer queue.
     if (currentApproval()?.posting && this.#yeses > 1) return;
+    if (this.#locks.has("creation:" + payer) || this.#creationWait(payer)) return;
     const ready = this.#fundingLook(job, payer);
     checks.reading = { ready, at: Date.now(), revision: this.#balanceRevision };
     // A failed upload never consumes this read.
@@ -5971,6 +6026,7 @@ export class AgencWallet {
   #markHired(jobId: string, signature?: string): void {
     const job = this.#store.state.jobs[jobId];
     this.#patchJob(jobId, (entry, state) => {
+      if (!entry.hireLanded) this.#noteCreation(state, entry);
       const child = childForJob(state, entry);
       if (child) {
         const hold = childHolds(state.agents[entry.agentId]!).childHolds?.[jobId];
@@ -6052,7 +6108,7 @@ export class AgencWallet {
     observeOnly = false,
   ): Promise<boolean> {
     // Every retry needs a fresh, successful absence check, even after a restart.
-    if (job.hireAttemptAt === null && !job.hireRetries) return false;
+    if (job.hireAttemptAt === null && !job.hireRetries && !job.hireCooldowns) return false;
     const matched = await landed().catch(async error => {
       // An unavailable task cannot permit a retry. Its independent receipt can still settle the hold.
       if (!observeOnly && job.fundingPayer && job.hireAttemptAt !== null) await this.#checkCreationReceipt(job, what);
@@ -6068,8 +6124,13 @@ export class AgencWallet {
       if (marker && outcome === "expired" && await this.#chain.sendNeverLands?.(marker).catch(() => false) !== true) return true;
       if (marker && (outcome === "expired" || outcome === "failed")) {
         const agent = this.#agentRecord(job.agentId);
-        const debit = outcome === "expired" ? 0n : (await this.#chain.reviewDebit?.(marker.signature, agent.address as Address))?.fee;
-        if (debit === undefined) return true;
+        const receipt = outcome === "failed" ? await this.#chain.reviewDebit?.(marker.signature, agent.address as Address) : null;
+        if (outcome === "failed" && !receipt) return true;
+        if (job.phase === "hiring" && receipt && creationCooldown(receipt.error)) {
+          this.#creationRefused(job, receipt.fee, marker.signature);
+          return true;
+        }
+        const debit = receipt?.fee ?? 0n;
         this.#patchJob(job.id, (entry, state) => {
           const agent = state.agents[entry.agentId]!;
           const holds = childHolds(agent).childHolds;
@@ -6092,18 +6153,33 @@ export class AgencWallet {
     const signature = job.signatures.hire;
     const lastValidBlockHeight = job.hireLastValidBlockHeight;
     if (signature && lastValidBlockHeight) {
-      const outcome = await this.#chain.workOutcome?.({ signature, lastValidBlockHeight });
+      const outcome = job.hireFailed ? "failed" : await this.#chain.workOutcome?.({ signature, lastValidBlockHeight });
       if (!outcome || outcome === "pending") return;
       if (outcome === "landed") {
         // The task may lag the signature. Wait for a matching task before publication.
-        if (!job.hireLanded) this.#patchJob(job.id, entry => { delete entry.fundingPayer; entry.hireLanded = true; }, false);
+        if (!job.hireLanded) this.#patchJob(job.id, (entry, draft) => {
+          this.#noteCreation(draft, entry);
+          delete entry.fundingPayer;
+          entry.hireLanded = true;
+        }, false);
         return;
       }
       // A structured rejection may have no status. Expiry alone supplies no reason.
       if (outcome === "failed" || (error instanceof AgencError && error.code !== null)) {
-        const reason = hireFailureText(error, what, job.mint === USDC ? this.#jobPayerName(job) : undefined);
-        this.#failJob(job.id, reason.code === "PRICE_CHANGED" || job.mint === USDC ? reason.message :
-          "The marketplace refused the transaction. A network fee may apply. Review a new quote.");
+        if (outcome === "failed" && job.phase === "hiring" && (creationCooldown(error) || !error) &&
+            (job.payer === "main" || this.#store.state.agents[job.agentId])) {
+          // The reward can no longer move. Release the balance even if the fee read fails.
+          // Keep the signature and the daily reservation until we know the fee and reason.
+          if (!job.hireFailed) this.#patchJob(job.id, entry => { entry.hireFailed = true; }, false);
+          const receipt = await this.#chain.reviewDebit?.(signature, this.#authority(job));
+          if (!receipt) return;
+          if (creationCooldown(receipt.error ?? error)) {
+            this.#creationRefused(job, receipt.fee, signature);
+            return;
+          }
+        }
+        const reason = hireFailureText(error, what, job.mint === USDC ? this.#jobPayerName(job) : undefined, true);
+        this.#failJob(job.id, reason);
         await this.#countFailedPurchase(job.id, outcome);
         return;
       }
@@ -6145,7 +6221,11 @@ export class AgencWallet {
       if (outcome === "expired" && !await this.#chain.sendNeverLands?.(receipt, job.task as Address)) return;
       if (!outcome || outcome === "pending") return;
       if (outcome === "landed") {
-        if (!job.hireLanded) this.#patchJob(jobId, entry => { delete entry.fundingPayer; entry.hireLanded = true; }, false);
+        if (!job.hireLanded) this.#patchJob(jobId, (entry, draft) => {
+          this.#noteCreation(draft, entry);
+          delete entry.fundingPayer;
+          entry.hireLanded = true;
+        }, false);
         return;
       }
       // A failed signature ends the balance hold even if its actual fee is not readable yet.
@@ -6169,6 +6249,38 @@ export class AgencWallet {
         else if (spend && rate) spend.microcents = microcents(paid, rate).toString();
       }, false);
     } catch (error) { this.#log(`job ${jobId} cost: ${describeSendFailure(error)}`); }
+  }
+
+  /** Forget a refused creation only together with the cost and count of that try. */
+  #creationRefused(job: JobRecord, fee = 0n, signature?: string) {
+    this.#nextPost.delete(job.id);
+    this.#patchJob(job.id, (entry, draft) => {
+      this.#noteCreation(draft, entry);
+      // A lagging node can supply the same blockhash. Count the try, but charge a signature only once.
+      const attempts = entry.hireCooldowns ??= [];
+      if (signature && attempts.includes(signature)) fee = 0n;
+      attempts.push(fee && signature ? signature : null);
+      const child = childForJob(draft, entry);
+      if (child) delete child.send;
+      const agent = draft.agents[entry.agentId];
+      if (signature && agent && entry.payer === "agent") {
+        settleStep(agent, signature, fee ? "failed" : "expired");
+        // This cost survives a decline, expiry or a new approval. Reserve only the remainder for this job.
+        const rate = draft.approvals[entry.approvalId ?? ""]?.quoteRate ?? draft.lastSolUsd?.value;
+        if (fee && rate) {
+          const cost = microcents(fee, rate);
+          reserveJobSpend(agent, signature, cost, 0n, this.#dayNow(), true);
+          const spend = agent.jobSpends?.find(row => row.id === entry.id);
+          if (spend?.microcents) spend.microcents = String(BigInt(spend.microcents) - cost);
+          const hold = childHolds(agent).childHolds?.[entry.id];
+          if (hold) hold.purchase = String(BigInt(hold.purchase) - fee);
+        }
+      }
+      if (fee) entry.hireFees = String(BigInt(entry.hireFees ?? 0) + fee);
+      clearCreationSend(entry);
+      delete entry.hireRetryAt;
+    });
+    this.#dropBalances();
   }
 
   /** Release the payer lock between tries. The five-second timer also checks this deadline. */
@@ -6223,8 +6335,14 @@ export class AgencWallet {
         throw new WalletError("NOT_AVAILABLE", "This quote has expired.");
       }
     };
+    const left = purchaseStepFee(this.#chain, job.approvedCosts) - BigInt(job.hireFees ?? 0);
+    let overBudget = false;
     const create = () => send({ assertAuthorized, onSigned: tx => {
       assertAuthorized();
+      if (operationFee(tx) > left) {
+        overBudget = true;
+        throw new WalletError("PRICE_CHANGED", "The network fee exceeds the remaining quote.");
+      }
       if (signed) throw new WalletError("NOT_AVAILABLE", "The funding transaction is awaiting confirmation.");
       const signature = getSignatureFromTransaction(tx);
       signed = signature;
@@ -6237,17 +6355,19 @@ export class AgencWallet {
       }, false);
     } });
     try {
-      this.#markHired(job.id, await this.#purchaseSend(job, "hire", create, gate));
+      const dispatch = () => this.#purchaseSend(job, "hire", create, gate);
+      this.#markHired(job.id, await withFeeLimit(left, BASE_FEE_LAMPORTS, dispatch));
     } catch (error) {
+      if (overBudget && !signed) return this.#returnToOwner(job.id, "The remaining quote cannot cover the network fee. Review the quote again.");
+      // Only a refusal of the first dispatch, or sizing before signing, proves a free retry.
+      const refused = error instanceof PreflightRefusal && error.signature === signed;
+      if ((refused || (!signed && !childForJob(this.#store.state, job)?.send)) && creationCooldown(error, !refused)) {
+        this.#creationRefused(job, 0n, signed);
+        return;
+      }
       if (!child && postNetworkError(error) && (!signed || this.#chain.sendNeverDispatched?.(signed))) throw error;
       if (signed && !child && unitRefused(signed) && this.#jobRecord(job.id).signatures.hire === signed) {
-        this.#patchJob(job.id, entry => {
-          delete entry.signatures.hire;
-          delete entry.fundingPayer;
-          delete entry.hireLastValidBlockHeight;
-          delete entry.hireTransaction;
-          entry.hireAttemptAt = null;
-        }, false);
+        this.#patchJob(job.id, clearCreationSend, false);
         throw new MoreUnits();
       }
       if (error instanceof PreflightRefusal && error.signature === signed && !child) {
@@ -6265,7 +6385,7 @@ export class AgencWallet {
       const failure = creationFailure(error, signed);
       if (signed && !child) {
         if (await landed().catch(() => false)) this.#markHired(job.id);
-        else if (failure === "failed" || assertionFailed(error)) await this.#checkCreationReceipt(this.#jobRecord(job.id), what, error);
+        else if (failure === "failed" || assertionFailed(error) || creationCooldown(error)) await this.#checkCreationReceipt(this.#jobRecord(job.id), what, error);
         return;
       }
       if (!child && job.mint === USDC && failure === "refused") {
@@ -6290,7 +6410,7 @@ export class AgencWallet {
           });
         } else {
           // A purchase that was not signed cost nothing, so nothing of it stays in the agent's day. A supplier's counts itself.
-          this.#failJob(job.id, hireFailureText(error, what, job.mint === USDC ? this.#jobPayerName(job) : undefined).message,
+          this.#failJob(job.id, hireFailureText(error, what, job.mint === USDC ? this.#jobPayerName(job) : undefined),
             signed || child ? undefined : "unsent");
         }
       }
@@ -6300,7 +6420,7 @@ export class AgencWallet {
 
   /** hiring -> hired, for a request: create its task with the reward in escrow. */
   async #stepSendRequest(job: JobRecord, readOnly = false, checks?: OrderChecks): Promise<void> {
-    const authority = job.payer === "main" ? this.mainAddress : (job.fundingPayer ?? this.#agentRecord(job.agentId).address) as Address;
+    const authority = this.#authority(job);
     const task = job.task as Address;
     const intent: RequestIntent = {
       ...(job.terms?.contest && { maxEntries: job.terms.contest.maxEntries }),
@@ -6333,9 +6453,10 @@ export class AgencWallet {
       const floor = await look.chain.getMinimumBalanceForRentExemption(0);
       const balance = deposits.payerSol ?? await look.chain.getBalance(payer.address);
       const hold = await this.#serviceHold(payer.address);
-      if (balance < (job.mint ? 0n : intent.rewardLamports) + deposits.total + floor + hold) {
+      const need = (job.mint ? 0n : intent.rewardLamports) + deposits.total - BigInt(job.hireFees ?? 0) + floor;
+      if (balance < need + hold) {
         if (this.#keepQuote(job)) return;
-        this.#failJob(job.id, hold > 0n && balance >= (job.mint ? 0n : intent.rewardLamports) + deposits.total + floor ? SERVICE_HOLD_REFUSAL
+        this.#failJob(job.id, hold > 0n && balance >= need ? SERVICE_HOLD_REFUSAL
           : job.mint ? this.#jobSolShortfall(job) : "There was not enough money to post the request. Nothing was spent.");
         return;
       }
@@ -6359,10 +6480,73 @@ export class AgencWallet {
     });
   }
 
-  /** hiring -> hired: send the hire once, then let the chain say what happened. */
+  #creationWait(payer: string) {
+    const last = this.#store.state.lastCreation?.[payer];
+    const start = this.#creationBoot.get(payer);
+    // On reopening, check the chain before trusting a date on the previous computer.
+    if (start === null) return;
+    const elapsed = start !== undefined ? this.#boot() - start : last && this.#now() - last.at;
+    if (elapsed === undefined || elapsed < 0) return;
+    const pause = this.#creationPauseMs ?? last?.pauseMs ?? 2_000;
+    const left = pause - elapsed;
+    if (left > 0) return { left, schedule: pause > 60_000 };
+  }
+
+  /** The payer lock can end at dispatch. Only creations queue through confirmation and the pause. */
   async #stepHire(job: JobRecord, readOnly = false, checks?: OrderChecks): Promise<void> {
+    if (readOnly) return this.#tryCreation(job, true);
+    const payer = this.#authority(job);
+    return this.#lock("creation:" + payer, async () => {
+      while (!this.#closed) {
+        if (job.hireAttemptAt === null) {
+          const paid = BigInt(job.hireFees ?? 0);
+          if ((job.hireCooldowns?.length ?? 0) >= CREATION_TRIES) {
+            this.#failJob(job.id, "The marketplace asked us to wait between jobs on all three tries." +
+              (paid ? "" : " Nothing was spent."), "unsent");
+            return;
+          }
+          if (paid && purchaseStepFee(this.#chain, job.approvedCosts) - paid < BASE_FEE_LAMPORTS) {
+            this.#returnToOwner(job.id, `The network charged ${solText(paid)}. Approve the quote again to cover another try.`);
+            return;
+          }
+          if (this.#waitingToRetry(job)) return;
+          const wait = this.#creationWait(payer);
+          if (wait?.schedule) {
+            this.#patchJob(job.id, entry => { entry.hireRetryAt = this.#now() + wait.left; });
+            return;
+          }
+          if (wait) {
+            checks = undefined;
+            if (this.#config.waitForCreation) await this.#config.waitForCreation(wait.left);
+            else await delay(wait.left, undefined, { signal: this.#listingAbort.signal }).catch(error => {
+              if (!this.#closed) throw error;
+            });
+            if (this.#closed) return;
+          }
+        }
+        await this.#tryCreation(job, false, checks);
+        const next = this.#store.state.jobs[job.id];
+        if (!next || next.phase !== "hiring" || next.hireAttemptAt !== null || next.hireCooldowns?.length === job.hireCooldowns?.length) return;
+        job = next;
+        checks = undefined;
+      }
+    });
+  }
+
+  // Only a busy network sets a delay of its own. For a creation pause the
+  // saved date is a wake-up time, and can be stale after a clock correction.
+  #waitingToRetry(job: JobRecord) {
+    const now = this.#now();
+    if (job.hireRetryAt === undefined || job.updatedAt > now || now >= job.hireRetryAt) return false;
+    if (job.hireRetries) return true;
+    const payer = job.payer === "main" ? this.mainAddress : this.#store.state.agents[job.agentId]?.address;
+    return !payer || !!this.#creationWait(payer);
+  }
+
+  /** Check again after waiting, including the task itself on every retry. */
+  async #tryCreation(job: JobRecord, readOnly = false, checks?: OrderChecks): Promise<void> {
     if (job.hireRetryAt !== undefined && job.hireAttemptAt === null) {
-      if (this.#now() < job.hireRetryAt) return;
+      if (this.#waitingToRetry(job)) return;
       if (this.#chain.rpcPaused && !currentApproval()) {
         // Other calls can start another pause before the timer wakes. Count one
         // blocked try per maximum pause without sending anything into the pause.
@@ -6374,7 +6558,7 @@ export class AgencWallet {
       await this.#stepSendRequest(job, readOnly, checks);
       return;
     }
-    const authority = job.payer === "main" ? this.mainAddress : (job.fundingPayer ?? this.#agentRecord(job.agentId).address) as Address;
+    const authority = this.#authority(job);
     const task = job.task as Address;
     const intent = {
       listing: job.listing as Address,
@@ -6424,9 +6608,10 @@ export class AgencWallet {
       const floor = await look.chain.getMinimumBalanceForRentExemption(0);
       const balance = deposits.payerSol ?? await look.chain.getBalance(payer.address);
       const hold = await this.#serviceHold(payer.address);
-      if (balance < (job.mint ? 0n : intent.priceLamports) + deposits.total + floor + hold) {
+      const need = (job.mint ? 0n : intent.priceLamports) + deposits.total - BigInt(job.hireFees ?? 0) + floor;
+      if (balance < need + hold) {
         if (this.#keepQuote(job)) return;
-        this.#failJob(job.id, hold > 0n && balance >= (job.mint ? 0n : intent.priceLamports) + deposits.total + floor ? SERVICE_HOLD_REFUSAL
+        this.#failJob(job.id, hold > 0n && balance >= need ? SERVICE_HOLD_REFUSAL
           : job.mint ? this.#jobSolShortfall(job) : "There was not enough money to place the order. Nothing was spent.");
         return;
       }
@@ -6455,14 +6640,14 @@ export class AgencWallet {
             if (!policy || childDigest(policy) !== childDigest(live.view.policy)) refuseChild("The supplier policy changed before dispatch.");
             const agent = this.#agentRecord(job.agentId);
             const held = childHolds(agent).childHolds?.[job.id];
-            if (!held || BigInt(live.view.maxDebit.lamports) > this.#workRoom(agent, held.rate, job.id))
+            if (!held || BigInt(live.view.maxDebit.lamports) - BigInt(job.hireFees ?? 0) > this.#workRoom(agent, held.rate, job.id))
               refuseChild("The daily allowance changed before dispatch.");
             this.#store.update(draft => {
               childForJob(draft, job)!.send = receipt;
               draft.jobs[job.id]!.hireAttemptAt = this.#now();
             });
           }, confirmed() {},
-        }, () => this.#sendCreation(job, "order", undefined, landed, () => sendHire(this.#chain, payer, intent, gate, job.approvedCosts!.protocolFeeBps, job.approvedCosts!.rentTerms!)));
+        }, () => this.#sendCreation(job, "order", undefined, landed, options => sendHire(this.#chain, payer, intent, gate, job.approvedCosts!.protocolFeeBps, job.approvedCosts!.rentTerms!, options)));
         return;
       }
       await this.#sendCreation(job, "order", deposits.publication, landed, options => withSigningLook(look.chain, "hire", () =>
@@ -12380,24 +12565,40 @@ export class AgencWallet {
       paymentRefusal(this.#agentRecord(job.agentId).standing, job.id, BigInt(job.priceLamports), job.mint, now), () => this.#workRate(true), { rates: [], now: seconds * 1000 });
   }
 
-  /** Nothing left this wallet for the order (`signed` was withheld), so its quote waits for the owner's yes again. */
+  /** No funding can still land. Keep any paid fees when returning the quote to its owner. */
   #returnToOwner(jobId: string, reason: string, signed?: string): void {
     this.#store.update(draft => {
       const job = draft.jobs[jobId]!, agent = draft.agents[job.agentId]!;
       job.phase = "needs_approval";
-      job.hireAttemptAt = null;
-      delete job.signatures.hire;
-      delete job.fundingPayer;
-      delete job.hireLastValidBlockHeight;
-      delete job.hireTransaction;
+      clearCreationSend(job);
       job.updatedAt = this.#now();
-      agent.jobSpends = agent.jobSpends?.filter(entry => entry.id !== jobId) ?? [];
-      if (signed) settleStep(agent, signed, "expired");
-      dropOrder(agent, jobId);
+      delete job.ownerApproved;
+      delete job.hireRetryAt;
+      if (agent) {
+        agent.jobSpends = agent.jobSpends?.filter(entry => entry.id !== jobId) ?? [];
+        if (signed) settleStep(agent, signed, "expired");
+        dropOrder(agent, jobId);
+      }
       const approval = job.approvalId && draft.approvals[job.approvalId];
       if (!approval) throw new WalletError("NOT_ALLOWED", "Request a new quote.");
       approval.status = "pending";
       approval.outsideLimits = reason;
+      const child = childForJob(draft, job);
+      if (child) {
+        // Only the supplier decision can authorize this escrow. Restore its private draft.
+        const holds = childHolds(agent).childHolds;
+        if (holds) delete holds[jobId];
+        job.hireRetries = 1;
+        delete job.hireFees;
+        delete job.hireCooldowns;
+        child.view.phase = "approval";
+        child.view.child.status = "needs_approval";
+        child.view.child.action = reason;
+        child.draft = { job, approval };
+        delete child.approvedAt;
+        delete draft.jobs[jobId];
+        delete draft.approvals[approval.id];
+      }
       this.#emit({ type: "approval", approvalId: approval.id });
     });
     this.#emit({ type: "job", jobId });
@@ -15585,7 +15786,7 @@ export class AgencWallet {
       // A refused purchase resumes as soon as the connection admits calls, even during a polling hold.
       if (!this.#closed) {
         for (const job of Object.values(this.#store.state.jobs)) {
-          if (job.phase === "hiring" && job.hireRetryAt !== undefined && job.hireRetryAt <= this.#now() &&
+          if (job.phase === "hiring" && job.hireRetryAt !== undefined && !this.#waitingToRetry(job) &&
               job.hireAttemptAt === null && !this.#locks.has(`job:${job.id}`) && (this.#failedRetryAt(job) ?? 0) <= this.#now()) {
             this.#backgroundWork(this.#advance(job.id));
           }

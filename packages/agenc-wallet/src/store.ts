@@ -348,6 +348,10 @@ export interface JobRecord {
   hireFailed?: true;
   /** Times the network was too busy to take the hire at all. It is sent again a few times. */
   hireRetries?: number;
+  /** Cooldown refusals under this approval. A paid try keeps its signature, a free one is null. */
+  hireCooldowns?: (string | null)[];
+  /** Network fees already paid out of the creation step, in lamports. */
+  hireFees?: string;
   /** Earliest retry of a refused creation, only while no transaction is in flight. */
   hireRetryAt?: number;
   /** When the task was confirmed to exist (start of the posting clock). */
@@ -568,6 +572,8 @@ export interface WalletState extends ChildHireState {
   allowanceClock?: "chain" | "restored";
   agents: Record<string, AgentRecord>;
   jobs: Record<string, JobRecord>;
+  /** Last confirmed creation or cooldown refusal by authority address, including across restart. */
+  lastCreation?: Record<string, { at: number; pauseMs: number }>;
   /** Seller delivery cache and durable review-change timestamps. */
   reviewIntents?: Record<string, {
     payer: string; agentId: string | null; rate: number | null; reconciled?: boolean;
