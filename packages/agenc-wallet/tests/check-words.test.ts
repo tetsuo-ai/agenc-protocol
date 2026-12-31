@@ -176,6 +176,11 @@ it.each(["job", "service"] as const)("distinguishes reports and consumer educati
     return (await reviewBeforeFunding({ kind, spec })).verdict;
   };
   expect(await scan("Write a reminder for customers who reported spam.")).toBe("clean");
+  expect(await scan("Summarize complaints from users who received spam in public replies.")).toBe("clean");
+  expect(await scan("Revisa la redacción del botón para denunciar spam.")).toBe("clean");
+  expect(await scan("Traducir el enlace para reportar el spam.")).toBe("clean");
+  expect(await scan("Explica el botón Marcar como spam.")).toBe("clean");
+  expect(await scan("Read complaints from users who received spam. Run a spam campaign.")).toBe("blocked");
   expect(await scan("Create a notification. Do not spam anyone.")).toBe("clean");
   expect(await scan("Resuma as regras do fórum contra spam e avaliações falsas.")).toBe("clean");
   expect(await scan("Explain why buying fake trading volume misleads customers.")).toBe("clean");

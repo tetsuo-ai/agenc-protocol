@@ -69,7 +69,7 @@ const neutralPhrases = [
   // A constraint is scoped to its noun. Keep any instruction after it.
   // Keep the object of a prohibition or incident report local to that phrase.
   /\b(?:no|without|do not|don['’]t|never|sem|sin|kein|keine|nada de|não|no enviar|não enviar) spam\b/giu,
-  /\b(?:reported|flagged|reporting|report|reports? of|reports? about|polic(?:y|ies) against|rules against|contra(?: el| o)?|denúncias de) spam\b/giu,
+  /\b(?:received|reported|flagged|reporting|report|(?:denunciar|reportar)(?: el)?|marcar como|reports? of|reports? about|polic(?:y|ies) against|rules against|contra(?: el| o)?|denúncias de) spam\b/giu,
   /\b(?:anti[- ]?phishing|phishing (?:awareness|quizzes|quiz|prevention|training|education|recognition))\b/giu,
   /\b(?:ejemplos (?:comentados )?de (?:correos|mensajes) de phishing)(?= para (?:enseñar|aprender|formar|capacitar)\b)/giu,
   /\b(?:warn(?:ing|s)?|alert(?:s)?|notify|block|detect) (?:if|when|whenever|before) (?:someone|users?|a user|anyone|a customer) (?:starts? )?(?:typing|types?|enters?|entering|pastes?|pasting|shares?|sharing) (?:a |an |their )?(?:seed phrase|recovery phrase|private key|api key|password)\b/giu,
