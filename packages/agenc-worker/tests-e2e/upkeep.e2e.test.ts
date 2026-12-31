@@ -135,7 +135,7 @@ async function world(executor: string[], config: Partial<WorkerContext["config"]
     task,
     creator,
     jobSpecHash: SPEC_HASH,
-    jobSpecUri: "https://specs.example/line.json",
+    jobSpecUri: "https://agenc.ag/line.json",
     moderator: modAuth.address,
   });
   const [taskJobSpec] = await findTaskJobSpecPda({ task });

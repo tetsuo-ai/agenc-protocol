@@ -60,6 +60,7 @@ import {
   type WorkerContext,
   type WorkerLogEvent,
 } from "../src/runtime.js";
+import { browseOpenWork, takeOpenWork } from "../src/chosen.js";
 import { ONE_TRY_OVER } from "../src/one-job.js";
 import { jobAccounts, rewardAfterShares, SHARE_TO_RECORD } from "../src/pay-shares.js";
 import { resultDataFromHashHex, sha256Hex } from "../src/result.js";
@@ -72,7 +73,7 @@ const WALLET = address("E5NfNsr4SxWf8wJtVH5m7WpujYzxT6f17CFqN6c51dWm");
 const PARENT = address("11111111111111111111111111111111");
 const LEGACY_LISTING = address("SysvarRent111111111111111111111111111111111");
 const REWARD = 4_200_000n;
-const SPEC_URI = "https://specs.example/task.json";
+const SPEC_URI = "https://agenc.ag/task.json";
 
 function taskArgs(
   status: TaskStatus,
@@ -822,7 +823,7 @@ describe("transaction-boundary recovery", () => {
     });
   });
 
-  it.each(["current", "edited", "tampered", "missing", "cheap-own", "cheap-open", "cheap-other", "above-max", "missing-budget", "missing-private-room"])("keeps service verification, funding and floor boundaries: %s", async (mode) => {
+  it.each(["current", "outside seller", "edited", "tampered", "missing", "cheap-own", "cheap-open", "cheap-other", "above-max", "missing-budget", "missing-private-room"])("keeps service verification, funding and floor boundaries: %s", async (mode) => {
     const stateDir = mkdtempSync(
       path.join(tmpdir(), "agenc-worker-revision-5-hire-"),
     );
@@ -839,7 +840,8 @@ describe("transaction-boundary recovery", () => {
       }),
     );
     const description = new Uint8Array(64);
-    const service = await sellingEnvelope({ schema: "agenc.listing.v1", description: "Promised scope", outputs: ["A finished report"] });
+    const listing = { schema: "agenc.listing.v1", description: "Promised scope", outputs: ["A finished report"] };
+    const service = await sellingEnvelope(listing);
     description.set(service.hash, 0);
     description.set(digest.bytes, 32);
     const [jobSpecPda] = await findTaskJobSpecPda({ task: TASK });
@@ -896,7 +898,14 @@ describe("transaction-boundary recovery", () => {
     const replacement = await sellingEnvelope({ description: "Different promises" });
     if (mode === "edited") accounts.set(LEGACY_LISTING, sellingListing(replacement.hash));
     if (mode === "missing") accounts.delete(LEGACY_LISTING);
-    ctx.fetchUri = async (uri) => uri === SPEC_URI ? body : mode === "tampered" ? replacement.body : service.body;
+    const asked: string[] = [];
+    if (mode === "outside seller") accounts.set(LEGACY_LISTING, sellingListing(service.hash, "https://seller.test/service"));
+    ctx.fetchUri = async uri => {
+      asked.push(uri);
+      if (uri === SPEC_URI) return body;
+      if (uri === "https://agenc.ag/api/listing-text/" + service.hex) return Buffer.from(values.canonicalJobSpecJson(listing));
+      return mode === "tampered" ? replacement.body : service.body;
+    };
     ctx.resolveAgencUri = vi.fn(async (uri) => {
       expect(uri).toBe(`agenc://job-spec/sha256/${service.hex}`);
       return service.body;
@@ -964,6 +973,7 @@ describe("transaction-boundary recovery", () => {
       expect(loadState(stateDir).openClaim).toBeNull();
       return;
     }
+    if (mode === "outside seller") expect(asked).toEqual([SPEC_URI, "https://agenc.ag/api/listing-text/" + service.hex]);
     if (mode === "edited") expect(ctx.resolveAgencUri).toHaveBeenCalledOnce();
     expect(claimTaskWithJobSpec).toHaveBeenCalledTimes(1);
     const claimInput = claimTaskWithJobSpec.mock.calls[0]?.[0];
@@ -3891,11 +3901,11 @@ async function sellingEnvelope(payload: Record<string, unknown>) {
   })) };
 }
 
-function sellingListing(hash: Uint8Array): Uint8Array {
+function sellingListing(hash: Uint8Array, specUri = "https://agenc.ag/service.json"): Uint8Array {
   return new Uint8Array(getServiceListingEncoder().encode({
     providerAgent: WORKER, authority: WALLET, listingId: new Uint8Array(32),
     name: new Uint8Array(32), category: new Uint8Array(32), tags: new Uint8Array(64),
-    specHash: hash, specUri: "https://specs.example/service.json", price: REWARD,
+    specHash: hash, specUri, price: REWARD,
     priceMint: null, requiredCapabilities: 1n, defaultDeadlineSecs: 3600n,
     operator: PARENT, operatorFeeBps: 0, state: 0, maxOpenJobs: 1, openJobs: 1,
     totalHires: 1n, totalRating: 0n, ratingCount: 0, version: 1n,
@@ -4732,4 +4742,30 @@ describe("local one-job admission", () => {
     expect(run.claimTaskWithJobSpec).not.toHaveBeenCalled();
     expect(existsSync(path.join(run.stateDir, "one-job-" + TASK))).toBe(false);
   });
+});
+
+it("leaves an outside job out of the list and refuses a direct take without visiting the buyer", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "open-jobs-"));
+  const payload = await sellingEnvelope({ title: "Work", instructions: "Write one line." });
+  const task = taskData(TaskStatus.Open, { dependsOn: PARENT });
+  const [pointer] = await findTaskJobSpecPda({ task: TASK });
+  const spec = Uint8Array.from(getTaskJobSpecEncoder().encode({ task: TASK, creator: CREATOR,
+    jobSpecHash: payload.hash, jobSpecUri: "https://buyer.test/job", createdAt: 1n, updatedAt: 1n, bump: 248, reserved: new Uint8Array(7) }));
+  const accounts = new Map<Address, Uint8Array>([[TASK, task], [WORKER, agentRegistrationData(0n)], [pointer, spec]]);
+  const ctx = context(dir, accounts, {}, []);
+  ctx.clusterTime = async () => 1_700_000_001;
+  ctx.gpa = { getProgramAccounts: async () => [{ address: TASK, data: task }] };
+  ctx.withChosenRoom = work => work(new AbortController().signal);
+  const read = vi.fn(async () => payload.body);
+  ctx.fetchUri = read;
+  const page = await browseOpenWork(ctx, agent, 0);
+  const exact = await browseOpenWork(ctx, agent, 0, TASK);
+  const approve = vi.fn();
+  const take = await takeOpenWork(ctx, agent, new AbortController().signal, TASK, approve).catch(error => error);
+  expect(read).not.toHaveBeenCalled();
+  expect(page).toMatchObject({ jobs: [], leftOut: [{ task: TASK, code: "outside", retryable: false }] });
+  expect(exact).toMatchObject({ jobs: [], eligibility: { message: expect.stringContaining("outside the marketplace") } });
+  expect(take).toMatchObject({ message: expect.stringContaining("outside the marketplace") });
+  expect(approve).not.toHaveBeenCalled();
+  expect(loadState(dir).openClaim).toBeNull();
 });

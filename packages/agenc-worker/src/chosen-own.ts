@@ -5,7 +5,7 @@ import type { Address } from "@solana/kit";
 import { TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import { syncDir } from "./claim-admission.js";
 import { parseJobBrief } from "./job-brief.js";
-import { fetchAndVerifyJobSpec } from "./job-spec.js";
+import { heldJobText } from "./job-spec.js";
 import { needsPrivateRoom } from "./room-work.js";
 import type { WorkerContext } from "./runtime.js";
 import { loadState, readJobEvidence, saveState, type OpenClaim } from "./state.js";
@@ -28,12 +28,11 @@ export async function ownResultTerms(ctx: WorkerContext, task: Address): Promise
   const rewardAmount = read.task.rewardAmount.toString();
   let spec: Record<string, unknown>;
   try {
-    const verified = await fetchAndVerifyJobSpec({ task, readAccount: ctx.readAccount,
-      ...(ctx.fetchUri && { fetchUri: ctx.fetchUri }), ...(ctx.resolveAgencUri && { resolveAgencUri: ctx.resolveAgencUri }) });
+    const verified = await heldJobText(ctx, task);
     spec = JSON.parse(new TextDecoder().decode(verified.content)) as Record<string, unknown>;
   } catch (error) {
     const held = loadState(ctx.stateDir).openClaim;
-    const kept = held?.task === task ? readJobEvidence(ctx.stateDir, held) : undefined;
+    const kept = held?.task === task ? readJobEvidence(ctx.stateDir, held) ?? ctx.keptRequest?.(task) : undefined;
     if (!kept) throw error;
     return { rewardAmount, request: kept.request, acceptance: kept.acceptance };
   }

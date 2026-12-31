@@ -498,10 +498,11 @@ export interface JobResult {
  * could not be reached just now (the wallet looks again by itself), "mismatch" when what came back is not what the
  * provider recorded.
  */
-export type DeliveryUnread = "unpublished" | "unreachable" | "mismatch" | "too_large";
+export type DeliveryUnread = "external" | "unpublished" | "unreachable" | "mismatch" | "too_large";
 
 /** What a buyer reads about a delivery that cannot be shown (0.1.23: outside workers' deliveries showed only a fingerprint). */
 export const DELIVERY_UNREAD_WORDS: Readonly<Record<DeliveryUnread, string>> = Object.freeze({
+  external: "This file is on the worker's own server. The worker's server will see your internet address.",
   too_large: "The file at the worker's address is larger than 16 MB, so Desktop can't check it.",
   unpublished: "The provider did not publish this delivery where Market can read it, so it cannot be shown here.",
   unreachable: "The delivery could not be fetched right now. Market tries again by itself.",
@@ -608,6 +609,10 @@ export interface JobView {
    * Absent when there is no delivery, when it was read, and while it has not been looked for yet.
    */
   deliveryUnread?: DeliveryUnread;
+  /** Identifies this delivery for an explicit read in Market. Never a URL. */
+  externalDelivery?: string;
+  /** An earlier version took a job whose text is still on the buyer's server. */
+  externalRequest?: string;
   /** What the delivery that waits for its buyer does not hold (`DELIVERY_LACK_WORDS`). */
   deliveryLack?: DeliveryLack;
   /**

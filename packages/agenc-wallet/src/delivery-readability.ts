@@ -87,6 +87,7 @@ function fileKind(bytes: Uint8Array): NonNullable<JobResult["file"]>["kind"] | u
 type Probe = Pick<ReadCheck, "state" | "reason" | "workerIssue"> & {
   result?: FetchedResult;
   badContent?: boolean;
+  external?: true;
 };
 
 /**
@@ -111,20 +112,16 @@ export async function probeCandidates(
 ): Promise<Probe> {
   let store: Probe | undefined;
   let worker: Probe | undefined;
-  const pending = new Set<AbortController>();
-  const read = async (uri: string, index: number, controller?: AbortController) => {
+  const read = async (uri: string, index: number) => {
     let outcome: ReadOutcome;
     let tooLarge = false;
-    if (controller) pending.add(controller);
     try {
       const fetch = isOwnStore(uri, index) ? fetchBytes : fetchWorker;
-      outcome = { kind: "bytes", bytes: await fetch(uri, controller && { signal: controller.signal }) };
+      outcome = { kind: "bytes", bytes: await fetch(uri) };
     } catch (error) {
       tooLarge = (error as { tooLarge?: unknown } | null)?.tooLarge === true;
       const status = (error as { status?: unknown } | null)?.status;
       outcome = typeof status === "number" ? { kind: "http", status } : { kind: "error" };
-    } finally {
-      if (controller) pending.delete(controller);
     }
     const answer = judgeOutcome(outcome, proofHashHex);
     // Drop even a mismatched body before waiting for another source.
@@ -136,21 +133,9 @@ export async function probeCandidates(
     }
     return { answer, kind: outcome.kind, result, tooLarge };
   };
-  // Race the worker against both stores. For ordinary store-only reads keep the registry as a fallback.
-  const parallel = candidates.every(isOwnStore) ? null : candidates.map((uri, i) => read(uri, i, new AbortController()));
-  if (parallel) {
-    const found = await Promise.any(parallel.map(async response => {
-      const { answer, result } = await response;
-      if (!result) throw answer;
-      return { ...answer, result };
-    })).catch(() => null);
-    if (found) {
-      for (const controller of pending) controller.abort();
-      return found;
-    }
-  }
+  // Candidates are in preference order. Do not start the next download until the previous one failed.
   for (const [index, uri] of candidates.entries()) {
-    const { answer, kind, result, tooLarge } = await (parallel?.[index] ?? read(uri, index));
+    const { answer, kind, result, tooLarge } = await read(uri, index);
     if (result) return { ...answer, result };
     if (!isOwnStore(uri, index)) {
       if (tooLarge) worker = { ...answer, workerIssue: "too_large" };

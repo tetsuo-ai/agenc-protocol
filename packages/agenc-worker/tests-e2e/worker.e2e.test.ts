@@ -163,7 +163,7 @@ describe("e2e: one worker tick against the real program", () => {
     // Moderate + pin the canonical envelope payload hash, so the worker's
     // fetch+verify path runs the protocol's genuine json-stable-v1 contract.
     const jobSpecHash = SPEC.hash;
-    const jobSpecUri = "https://specs.example/haiku.json";
+    const jobSpecUri = "https://agenc.ag/haiku.json";
     await modClient.send([
       await facade.recordTaskModeration({
         task,
@@ -413,7 +413,7 @@ describe("e2e: one worker tick against the real program", () => {
       task,
       creator,
       jobSpecHash,
-      jobSpecUri: "https://specs.example/swapped.json",
+      jobSpecUri: "https://agenc.ag/swapped.json",
       moderator: modAuth.address,
     });
     const [taskJobSpec] = await findTaskJobSpecPda({ task });
@@ -519,7 +519,7 @@ describe("e2e: one worker tick against the real program", () => {
       task,
       creator,
       jobSpecHash: oversizedHash,
-      jobSpecUri: "https://specs.example/oversized.txt",
+      jobSpecUri: "https://agenc.ag/oversized.txt",
       moderator: modAuth.address,
     });
     ctx.fetchUri = async () => oversized.body;

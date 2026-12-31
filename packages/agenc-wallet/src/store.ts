@@ -403,11 +403,12 @@ export interface JobRecord {
   requiredFileChange?: string;
   result: JobResult | null;
   /** Durable download pointer, retained even when a fetch fails or the job is paid. */
+  externalRequest?: string;
   deliveryPointer?: { hash: string; dataBase64: string; reviewKey?: string; legacyFileList?: true };
   /** Verified public reads per submission. An empty list means the body alone has been verified. */
   verifiedReads?: Record<string, string[]>;
   /** Why the delivery at `deliveryPointer` (this hash) could not be read the last time it was looked for. */
-  deliveryMiss?: { hash: string; why: import("./client/types.js").DeliveryUnread; workerIssue?: import("./delivery-readability.js").ReadCheck["workerIssue"] };
+  deliveryMiss?: { hash: string; changedFile?: true; why: import("./client/types.js").DeliveryUnread; workerIssue?: import("./delivery-readability.js").ReadCheck["workerIssue"] };
   /** The reads of the delivery at `deliveryPointer` made to tell the person when it cannot be read (0.1.29). */
   deliveryRead?: import("./delivery-readability.js").ReadWatch;
   /** The pointer was authenticated against the final paid commitment. */

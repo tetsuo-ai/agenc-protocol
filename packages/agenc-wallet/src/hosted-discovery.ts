@@ -1,6 +1,7 @@
 import { USDC_MINT } from "./client/format.js";
 import type { Address } from "@solana/kit";
-import { JobSpecUnreachableError, type UriFetcher } from "@tetsuo-ai/agenc-worker";
+import { retryDelay } from "./rpc-limit.js";
+import { JobSpecError, JobSpecUnreachableError, fetchListingText, isAgencContentUri, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { getServiceListingDecoder, getServiceListingDiscriminatorBytes, ListingState } from "@tetsuo-ai/marketplace-sdk";
 import { WalletError } from "./errors.js";
 import { record, safeAddress, safeBigInt, finite, tidyText } from "./hosted-http.js";
@@ -30,14 +31,14 @@ const FINISHED_PAGE = 100;
  * The marketplace's read routes refuse a client that asks too often, so the
  * lists of finished jobs are read one at a time, this far apart.
  */
-const DEFAULT_FINISHED_GAP_MS = 1_200;
+const DEFAULT_FINISHED_GAP_MS = 400;
 
 /** A description that could not be read is tried again after this long. */
 const DETAILS_RETRY_MS = 10 * 60_000;
 // A buyer returning to one listing after a network outage should be able
 // to get a fresh quote. Neither browsing nor invalid content gets this retry.
 const SELECTED_RETRY_MS = 30_000;
-/** Descriptions are read from their providers' hosts this many at a time. */
+/** Descriptions are read this many at a time. */
 const DETAILS_AT_ONCE = 6;
 const DEFAULT_DETAILS_WAIT_MS = 2_500;
 
@@ -62,7 +63,7 @@ interface ListedService {
   listedCategory: string | null;
   /** The hash the listing committed its description to. */
   specHashHex: string | null;
-  /** Where that description is published, when it is a public https address. */
+  /** The original store address, or null to ask the marketplace by hash. */
   specUri: string | null;
 }
 
@@ -131,7 +132,10 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
   const now = options.now ?? Date.now;
   const detailsCache = options.detailsCache ?? openDetailsCache({ now });
   const detailsWaitMs = Math.max(0, options.detailsWaitMs ?? DEFAULT_DETAILS_WAIT_MS);
-  const finishedGapMs = Math.max(0, options.finishedGapMs ?? DEFAULT_FINISHED_GAP_MS);
+  const normalGapMs = Math.max(0, options.finishedGapMs ?? DEFAULT_FINISHED_GAP_MS);
+  let finishedGapMs = normalGapMs;
+  let finishedRound: symbol | undefined;
+  let retryAfter = 0;
   const finished = new Map<string, { completed: number | undefined; index: ReturnType<typeof finishedIndex> }>();
   /** The last read of finished jobs, which the next one waits for. */
   let finishedTurn: Promise<unknown> = Promise.resolve();
@@ -139,26 +143,22 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
   let finishedAskedAt = Number.NEGATIVE_INFINITY;
 
   /** When a description last failed to load, by hash and address. */
-  const detailsFailedAt = new Map<string, { at: number; unreachable: boolean }>();
+  const detailsFailedAt = new Map<string, { at: number; unreachable: boolean; hold?: number }>();
   /** Descriptions being read right now, by hash and address. */
   const detailsInFlight = new Map<string, Promise<void>>();
   let detailsRunning = 0;
   const detailsWaiting: Array<() => void> = [];
 
-  /**
-   * Read one service's description from where its listing says it is and keep
-   * it only if it is the text the listing committed to. The address is the
-   * provider's own, so it is fetched like any other untrusted address: public
-   * hosts only, bounded size, bounded time.
-   */
-  async function loadDetails(specHashHex: string, uri: string): Promise<void> {
+  /** No off-site address reaches a transport, including after a failed read by hash. */
+  async function loadDetails(specHashHex: string, uri: string | null): Promise<void> {
     if (detailsRunning >= DETAILS_AT_ONCE) {
       await new Promise<void>((resolve) => detailsWaiting.push(resolve));
     }
     detailsRunning += 1;
     const key = `${specHashHex} ${uri}`;
     try {
-      const payload = await verifiedListingPayload(await publicFetcher(uri), specHashHex);
+      const payload = uri !== null ? await verifiedListingPayload(await publicFetcher(uri), specHashHex)
+        : (await fetchListingText(specHashHex, publicFetcher)).payload;
       if (payload === null) {
         detailsFailedAt.set(key, { at: now(), unreachable: false });
       } else {
@@ -166,7 +166,10 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         detailsFailedAt.delete(key);
       }
     } catch (error) {
-      detailsFailedAt.set(key, { at: now(), unreachable: error instanceof JobSpecUnreachableError });
+      const at = now();
+      const hold = error instanceof JobSpecError && error.retryAfter && (error.status === 429 || error.status === 503)
+        ? retryDelay(new Headers({ "retry-after": error.retryAfter }), at) : null;
+      detailsFailedAt.set(key, { at, unreachable: error instanceof JobSpecUnreachableError, ...(hold && { hold }) });
     } finally {
       detailsRunning -= 1;
       detailsWaiting.shift()?.();
@@ -178,11 +181,11 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
     const { specHashHex, specUri } = entry;
     const known = specHashHex === null ? undefined : detailsCache.get(specHashHex);
     if (known !== undefined) return describedRow(entry, known, "ready");
-    if (specHashHex === null || specUri === null) return describedRow(entry, NO_DETAILS, "unavailable");
+    if (specHashHex === null) return describedRow(entry, NO_DETAILS, "unavailable");
     const key = `${specHashHex} ${specUri}`;
     const failed = detailsFailedAt.get(key);
     const retryMs = selected && failed?.unreachable ? SELECTED_RETRY_MS : DETAILS_RETRY_MS;
-    if (failed !== undefined && now() - failed.at < retryMs) {
+    if (failed !== undefined && now() - failed.at < Math.max(retryMs, failed.hold ?? 0)) {
       return describedRow(entry, NO_DETAILS, "unavailable");
     }
     if (!detailsInFlight.has(key)) {
@@ -216,7 +219,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
     const listingVersion = safeBigInt(item.version);
     const deadline = finite(item.defaultDeadlineSecs);
     const specHash = typeof item.specHash === "string" ? item.specHash.toLowerCase() : "";
-    const specUri = typeof item.specUri === "string" ? item.specUri.trim() : "";
+    const specUri = typeof item.specUri === "string" ? item.specUri : "";
     return {
       base: {
         listing,
@@ -241,7 +244,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         .slice(0, MAX_LISTED_TAGS).flatMap((tag: unknown) => tidyText(tag, 64) ?? []),
       listedCategory: tidyText(item.category, 40),
       specHashHex: HEX64.test(specHash) ? specHash : null,
-      specUri: /^https:\/\/[^\s]{1,500}$/.test(specUri) ? specUri : null,
+      specUri: specUri.length <= 508 && isAgencContentUri(specUri) ? specUri : null,
     };
   }
 
@@ -308,13 +311,20 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
   function finishedIndex(provider: Address) {
     return createPagedIndex({
       now, ttl: FINISHED_TTL_MS, budget: 30_000,
-      read: (page, timeout) => read(`/api/tasks?provider=${provider}&pageSize=${FINISHED_PAGE}${page === 1 ? "" : `&page=${page}`}`, timeout),
+      read: async (page, timeout) => {
+        const response = await read(`/api/tasks?provider=${provider}&pageSize=${FINISHED_PAGE}${page === 1 ? "" : `&page=${page}`}`, timeout);
+        if (response.status === 429) {
+          finishedGapMs = Math.max(finishedGapMs, 1_200, retryDelay(response.headers, Date.now()) ?? 0);
+          retryAfter = Date.now() + finishedGapMs;
+        }
+        return response;
+      },
       parse: (item) => item.status === "settled" && item.providerAgent === provider ? safeAddress(item.pda) : null,
     });
   }
 
   return {
-    async finishedJobs(provider, completed) {
+    async finishedJobs(provider, completed, round) {
       // A new completion on the chain supersedes even a recent hosted list.
       const prior = finished.get(provider);
       const index = prior && (completed === undefined || prior.completed === completed) ? prior.index : finishedIndex(provider);
@@ -327,7 +337,13 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         .then(async () => {
           const again = index.cached();
           if (again) return again;
-          const wait = finishedAskedAt + finishedGapMs - Date.now();
+          // A new pass starts at the ordinary pace, once any outstanding Retry-After has elapsed.
+          if (round !== finishedRound) {
+            finishedRound = round;
+            finishedGapMs = normalGapMs;
+          }
+          const wait = Math.max(retryAfter, finishedAskedAt + finishedGapMs) - Date.now();
+          if (wait > 2_147_483_647) throw new WalletError("NETWORK", "The marketplace asked us to wait.");
           if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait));
           finishedAskedAt = Date.now();
           return index.load();
@@ -344,7 +360,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         indexes.set(state, index);
       }
       const listed = index.cached() ?? (filters?.listing ? await exactListing(filters.listing, state, filters.provider) : await index.load());
-      // Provider profiles use the catalog, even on a narrow search. Fetch provider-hosted
+      // Provider profiles use the catalog, even on a narrow search. Fetch service
       // descriptions only for candidates that could reach the result page.
       const describeMatch = (entry: ListedService): CatalogRow => {
         if ((filters?.listing !== undefined && entry.base.listing !== filters.listing)

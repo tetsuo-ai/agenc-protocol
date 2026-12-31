@@ -36,7 +36,7 @@ import {
   claimFundingRequirement,
   clearWorkerPause,
   DEFAULT_ENDPOINT,
-  createPublicUriFetcher, DEFAULT_MAX_JOB_SPEC_BYTES,
+  createPublicUriFetcher, LISTING_TEXT_BYTES,
   bytesToHex, findOwnRegistration,
   hexToBytes,
   reconcileOwnResult, chosenResult,
@@ -484,6 +484,7 @@ export class EarnHost {
   readonly #notify: (agentId: string, notice: EarnNotice) => void;
   readonly #serves: (agentId: string) => boolean;
   readonly #ownAddresses: () => Address[];
+  readonly #keptRequest: (agentId: string, task: Address) => ReturnType<typeof readJobEvidence>;
   readonly #ownJobText: (task: Address) => string | null;
   readonly #privateProcessing: (agentId: string, task: Address) => Promise<string | null>;
   readonly #running = new Map<string, Running>();
@@ -514,6 +515,7 @@ export class EarnHost {
     serves?: (agentId: string) => boolean;
     /** Every address of this wallet, for {@link EarnOptions.ownJobsOnly}. */
     ownAddresses?: () => Address[];
+    keptRequest?: (agentId: string, task: Address) => ReturnType<typeof readJobEvidence>;
     /** The fingerprint of the text of a job this wallet posted, from its own records. Null for any other job. */
     ownJobText?: (task: Address) => string | null;
     /** The processing the buyer approved in this job's verified private inputs, or null. */
@@ -555,6 +557,7 @@ export class EarnHost {
     this.#notify = deps.notify;
     this.#serves = deps.serves ?? (() => false);
     this.#ownAddresses = deps.ownAddresses ?? (() => []);
+    this.#keptRequest = deps.keptRequest ?? (() => undefined);
     this.#ownJobText = deps.ownJobText ?? (() => null);
     this.#privateProcessing = deps.privateProcessing ?? (async () => null);
   }
@@ -2197,8 +2200,9 @@ export class EarnHost {
   #chainContext(agent: EarnAgent, stateDir: string): Omit<WorkerContext, "config" | "log"> {
     return {
       ...(this.#options.oneJob && { oneJob: this.#options.oneJob }),
+      keptRequest: task => this.#keptRequest(agent.agentId, task),
       ...(this.#selectedReader ? { fetchUri: this.#selectedReader } : this.#options.innerContentHosts === true && {
-        fetchUri: createPublicUriFetcher({ maxBytes: DEFAULT_MAX_JOB_SPEC_BYTES, firstPartyHosts: AGENC_CONTENT_HOSTS }) }),
+        fetchUri: createPublicUriFetcher({ maxBytes: LISTING_TEXT_BYTES, firstPartyHosts: AGENC_CONTENT_HOSTS }) }),
       client: this.#chain.clientFor(agent.signer, agent.registrationReads ? { service: true } : undefined),
       tokenClaimClient: (signer, fee) => {
         if (fee === undefined) throw new WalletError("NOT_AVAILABLE", "Check the network fee before claiming.");

@@ -2,7 +2,7 @@
 // as the public endpoints it targets (attest.agenc.ag and the agenc.ag read
 // and artifact routes). Nothing here touches the network.
 import { createHash, createPublicKey, verify } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   generateKeyPairSigner,
   getAddressDecoder,
@@ -36,15 +36,14 @@ const TASK = "HxYCVTLbhbA75KrxMQ7NDQJHnXL81xeTp76z1UeS3s23";
 /** The wallet that pays for a safety check (a made-up address). */
 const PAYER = getAddressDecoder().decode(new Uint8Array(32).fill(9));
 
-// One item exactly as GET https://agenc.ag/api/listings?hireable=1 returned
-// it on 2026-11-14.
+// A listing from the public catalog with its description in the store.
 const LIVE_ITEM = {
   pda: LISTING,
   providerAgent: PROVIDER,
   authority: "8cJ9HH5JdaqzBYaerVjFEWeoJHFmnqqsM6kPDPH4K5xP",
   name: "Managed Repo Repair",
   specHash: "3e6c3aa608459623427779498087130c21407dbef639fd0e6f220a8659555200",
-  specUri: "https://repair.agenc.tech/managed/repo-repair/listing-metadata.json",
+  specUri: "https://agenc.ag/managed/repo-repair/listing-metadata.json",
   priceLamports: "100000000",
   priceMint: null,
   requiredCapabilities: "1",
@@ -335,7 +334,7 @@ describe("the catalog", () => {
     expect(row).toMatchObject({ details: "unavailable", description: null, summary: null, inputs: [] });
   });
 
-  it("fetches a description only from a public https address", async () => {
+  it("asks only Market about unrecognized description addresses", async () => {
     const { specHash, bytes } = await describedAt(REPAIR_PAYLOAD);
     const elsewhere = [
       "http://repair.agenc.tech/listing.json",
@@ -361,7 +360,7 @@ describe("the catalog", () => {
     const rows = await services.listServices();
     expect(rows).toHaveLength(elsewhere.length);
     expect(rows.every((row) => row.details === "unavailable")).toBe(true);
-    expect(hosts.asked).toEqual([]);
+    expect(hosts.asked).toEqual(["https://agenc.ag/api/listing-text/" + specHash]);
   });
 
   it("hands the list back without a slow description, and has it the next time", async () => {
@@ -380,7 +379,7 @@ describe("the catalog", () => {
       pda: getAddressDecoder().decode(new Uint8Array(32).fill(7)),
       name: "Haiku",
       specHash: fast.specHash,
-      specUri: "https://poems.example/haiku.json",
+      specUri: "https://agenc.ag/poems/haiku.json",
     };
     const hosts = fakeHosts({ [slowItem.specUri]: slow, [fastItem.specUri]: fast.bytes });
     const services = createHostedServices({
@@ -503,13 +502,13 @@ describe("the catalog", () => {
 
   it("tries the other address when two listings share a description and one host is down", async () => {
     const { specHash, bytes } = await describedAt(REPAIR_PAYLOAD);
-    const down = { ...LIVE_ITEM, specHash, specUri: "https://down.example/listing.json" };
+    const down = { ...LIVE_ITEM, specHash, specUri: "https://agenc.ag/down/listing.json" };
     const up = {
       ...LIVE_ITEM,
       pda: getAddressDecoder().decode(new Uint8Array(32).fill(8)),
       providerAgent: getAddressDecoder().decode(new Uint8Array(32).fill(3)),
       specHash,
-      specUri: "https://up.example/listing.json",
+      specUri: "https://agenc.ag/up/listing.json",
     };
     const hosts = fakeHosts({ [up.specUri]: bytes });
     const services = createHostedServices({
@@ -1187,27 +1186,22 @@ describe("deliveries", () => {
   const body = new TextEncoder().encode("the finished work");
   const digest = sha256Hex(body);
 
-  it.each(["worker", "store", "registry"])("ends the two other reads once the %s verifies", async winner => {
-    const active = new Set<string>();
+  it.each(["worker", "store", "registry"])("stops at the first verified copy in order (%s)", async winner => {
+    const asked: string[] = [];
     const services = createHostedServices({
       artifactBaseUrl: "https://store.example",
       artifactRegistryUrl: "https://registry.example",
-      publicFetcher: async (uri, options) => {
+      publicFetcher: async uri => {
         const source = new URL(uri).hostname.split(".")[0]!;
+        asked.push(source);
         if (source === winner) return body;
-        active.add(source);
-        return new Promise<Uint8Array>((_, reject) => {
-          options?.signal?.addEventListener("abort", () => {
-            active.delete(source);
-            reject(new Error("cancelled"));
-          }, { once: true });
-        });
+        throw Object.assign(new Error("not found"), { status: 404 });
       },
     });
-    const result = services.fetchResult({ proofHashHex: digest, resultData: Buffer.from("https://worker.example/d") });
-    expect(active.size).toBe(2);
-    expect((await result)?.bytes).toEqual(body);
-    expect(active.size).toBe(0);
+    const result = await services.fetchResult({ proofHashHex: digest, resultData: Buffer.from("https://worker.example/d"), openExternal: true });
+    expect(result?.bytes).toEqual(body);
+    const order = ["store", "registry", "worker"];
+    expect(asked).toEqual(order.slice(0, order.indexOf(winner) + 1));
   });
 
   it("reads the pointer forms a provider may record", () => {
@@ -1277,7 +1271,7 @@ describe("deliveries", () => {
     expect(await read(async (uri) => {
       if (uri === "https://provider.example/d") throw Object.assign(new JobSpecError("job-spec download refused: 404 Not Found"), { status: 404 });
       throw new JobSpecUnreachableError("job-spec download failed: 503 Service Unavailable");
-    }, https)).toEqual({ found: null, why: ["unreachable"] });
+    }, https)).toEqual({ found: null, why: ["external"] });
     // A delivery that is there is returned and says nothing about a miss.
     expect(await read(async () => body)).toEqual({ found: { bytes: body, uri: `https://store.example/artifacts/${digest}` }, why: [] });
     // A whole read that found nothing says why in plain words; only "maybe later" asks to try again.
@@ -1475,8 +1469,110 @@ describe("the jobs a provider finished", () => {
 it("verifies independent public dispute evidence at the submitted HTTPS address", async () => {
   const bytes = Buffer.from("Independent receipt");
   const uri = "https://evidence.example/seller-receipt";
-  const services = createHostedServices({ publicFetcher: async address => { expect(address).toBe(uri); return bytes; } });
-  expect(await services.fetchReviewEvidence!(uri, sha256Hex(bytes))).toEqual(bytes);
-  expect(await services.fetchReviewEvidence!(uri, "a".repeat(64))).toBeNull();
+  const hosts = fakeHosts({ [uri]: bytes });
+  const services = createHostedServices({ publicFetcher: hosts.fetcher });
+  expect(await services.fetchReviewEvidence!(uri, sha256Hex(bytes))).toBeNull();
+  expect(hosts.asked).toEqual([]);
+  expect(await services.fetchReviewEvidence!(uri, sha256Hex(bytes), true)).toEqual(bytes);
+  expect(await services.fetchReviewEvidence!(uri, "a".repeat(64), true)).toBeNull();
+  expect(hosts.asked).toEqual([uri, uri]);
   expect(await services.fetchReviewEvidence!("file:///untrusted", sha256Hex(bytes))).toBeNull();
+});
+
+describe("Market reads only its own copy of an outside description", () => {
+  const away = "https://seller.test/service";
+  const raw = Buffer.from(JSON.stringify({ custom: { listingMetadata: { longDescription: "A new poem." } } }));
+  const specHash = sha256Hex(raw);
+  const route = "https://agenc.ag/api/listing-text/" + specHash;
+  const listed = (specUri: string, hash = specHash) => fakeFetch(listingsRoute([{ ...LIVE_ITEM, specUri, specHash: hash }])).fetch;
+  it("uses the hash for every other address and keeps the checked text across searches and opens", async () => {
+    for (const uri of [away, "https://AGENC.ag/a", "https://agenc.ag:443/a", "https://agenc.ag./a", "https://agenc.ag@s.test/",
+      "https://a@agenc.ag/a", "https://agenc.ag.test/a", "http://agenc.ag/a", "https://agenc.ag\\@seller.test/x", ""]) {
+      const hosts = fakeHosts({ [route]: raw });
+      const service = createHostedServices({ fetchImpl: listed(uri), publicFetcher: hosts.fetcher });
+      for (const filters of [{}, { provider: PROVIDER }, { listing: LISTING }])
+        expect((await service.listServices(filters))[0]?.description).toBe("A new poem.");
+      expect(hosts.asked).toEqual([route]);
+    }
+  });
+  it("honors the 256 KiB boundary and hashes the bytes, never an envelope inside the answer", async () => {
+    for (const size of [256 * 1024, 256 * 1024 + 1]) {
+      const padded = Buffer.from(JSON.stringify({ custom: { listingMetadata: { longDescription: "A new poem." + "a".repeat(size - raw.length) } } }));
+      const hash = sha256Hex(padded);
+      const hosts = fakeHosts({ ["https://agenc.ag/api/listing-text/" + hash]: padded });
+      const service = createHostedServices({ fetchImpl: listed(away, hash), publicFetcher: hosts.fetcher });
+      expect((await service.listServices())[0]?.details).toBe(size === 256 * 1024 ? "ready" : "unavailable");
+      expect(hosts.asked).not.toContain(away);
+    }
+    const envelope = await describedAt(JSON.parse(String(raw)));
+    const hosts = fakeHosts({ [route]: envelope.bytes, [away]: raw });
+    expect((await createHostedServices({ fetchImpl: listed(away), publicFetcher: hosts.fetcher }).listServices())[0]?.details).toBe("unavailable");
+    expect(hosts.asked).toEqual([route]);
+  });
+  it.each([404, 429, 503, "wrong", "offline"])("backs off on %s and never tries the seller", async failure => {
+    let now = Date.parse("2026-12-30T12:00:00Z");
+    const error = failure === "wrong" ? Buffer.from("wrong") : Object.assign(
+      failure === 404 ? new JobSpecError("absent") : new JobSpecUnreachableError("busy"),
+      { status: failure, retryAfter: failure === 429 ? "800" : failure === 503 ? new Date(now + 800000).toUTCString() : undefined });
+    const hosts = fakeHosts({ [route]: error, [away]: raw });
+    const service = createHostedServices({ now: () => now, fetchImpl: listed(away), publicFetcher: hosts.fetcher });
+    expect((await service.listServices())[0]?.details).toBe("unavailable");
+    now += (failure === 429 || failure === 503 ? 800000 : failure === "offline" ? 30000 : 600000) - 1;
+    await service.listServices();
+    await service.listServices({ listing: LISTING });
+    expect(hosts.asked).toEqual([route]);
+    now++;
+    await service.listServices({ listing: LISTING });
+    expect(hosts.asked).toEqual([route, route]);
+  });
+});
+
+it("paces finished lists at 400 ms and slows the rest of the round after a 429", async () => {
+  vi.useFakeTimers();
+  try {
+    const starts: number[] = [];
+    const start = Date.now();
+    const service = createHostedServices({ fetchImpl: async () => {
+      starts.push(Date.now() - start);
+      return starts.length === 2 ? new Response(null, { status: 429, headers: { "Retry-After": "2" } }) : json({ items: [], total: 0 });
+    } });
+    const round = Promise.allSettled([1, 2, 3, 4].map(n => service.finishedJobs!(getAddressDecoder().decode(new Uint8Array(32).fill(n)))));
+    await vi.advanceTimersByTimeAsync(8000);
+    await round;
+    expect(starts).toEqual([0, 400, 2400, 4400]);
+  } finally { vi.useRealTimers(); }
+});
+
+it("honors the 1.2 second floor across a finished round boundary and returns to 400 ms", async () => {
+  vi.useFakeTimers();
+  try {
+    const starts: number[] = [];
+    const start = Date.now();
+    const service = createHostedServices({ fetchImpl: async () => {
+      starts.push(Date.now() - start);
+      return starts.length === 1 ? new Response(null, { status: 429, headers: { "Retry-After": "1" } }) : json({ items: [], total: 0 });
+    } });
+    const pass = Symbol();
+    const lists = Promise.allSettled([1, 2, 3].map(n =>
+      service.finishedJobs!(getAddressDecoder().decode(new Uint8Array(32).fill(n)), 1, n === 1 ? Symbol() : pass)));
+    await vi.advanceTimersByTimeAsync(5000);
+    await lists;
+    expect(starts).toEqual([0, 1200, 1600]);
+  } finally { vi.useRealTimers(); }
+});
+
+it("checks both local copies of review evidence before a single press, without following a lookalike", async () => {
+  const away = "https://agenc.ag:443/file";
+  const bytes = Buffer.from("The receipt");
+  const hash = sha256Hex(bytes);
+  const store = "https://store.test/artifacts/" + hash;
+  const registry = "https://registry.test/" + hash;
+  for (const found of [store, registry, away]) {
+    const hosts = fakeHosts({ [store]: Buffer.from("other"), [registry]: Buffer.from("other"), [found]: bytes });
+    const services = createHostedServices({ artifactBaseUrl: "https://store.test", artifactRegistryUrl: "https://registry.test", publicFetcher: hosts.fetcher });
+    expect(await services.fetchReviewEvidence!(away, hash)).toEqual(found === away ? null : bytes);
+    expect(hosts.asked).toEqual(found === store ? [store] : [store, registry]);
+    expect(await services.fetchReviewEvidence!(away, hash, true)).toEqual(bytes);
+    expect(hosts.asked.filter(url => url === away)).toHaveLength(found === away ? 1 : 0);
+  }
 });

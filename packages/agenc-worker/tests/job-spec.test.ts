@@ -69,7 +69,7 @@ async function jobSpecAccount(overrides: {
       task: TASK,
       creator: CREATOR,
       jobSpecHash: overrides.jobSpecHash ?? defaultHash,
-      jobSpecUri: overrides.jobSpecUri ?? "https://specs.example/spec.json",
+      jobSpecUri: overrides.jobSpecUri ?? "https://agenc.ag/spec.json",
       createdAt: 0n,
       updatedAt: 0n,
       bump: 250,
@@ -93,7 +93,7 @@ describe("fetchAndVerifyJobSpec", () => {
       fetchUri: async () => fixture.body,
     });
     expect(verified.content).toEqual(fixture.canonicalPayload);
-    expect(verified.jobSpecUri).toBe("https://specs.example/spec.json");
+    expect(verified.jobSpecUri).toBe("https://agenc.ag/spec.json");
     expect(verified.jobSpecHash).toEqual(fixture.hash);
   });
 
@@ -397,7 +397,7 @@ describe("public-only job-spec downloader", () => {
     for (const uri of ["http://agenc.example/job", "https://agenc.example:8443/job", "https://other.example/job", "https://sub.agenc.example/job", "https://10.0.0.7/job"])
       await expect(fetcher(uri)).rejects.toThrow(/non-public/);
     expect(asked).toHaveLength(4);
-    await expect(fetcher("https://agenc.example/away")).rejects.toThrow(/non-public/);
+    await expect(fetcher("https://agenc.example/away")).rejects.toThrow(/redirect/);
     expect(asked).toHaveLength(5);
   });
 
@@ -448,7 +448,7 @@ describe("public-only job-spec downloader", () => {
         };
       },
     });
-    await expect(fetcher("https://public.example/job")).rejects.toThrow(/non-public/);
+    await expect(fetcher("https://public.example/job")).rejects.toThrow(/redirect/);
     expect(requestedHosts).toEqual(["public.example"]);
   });
 
@@ -496,5 +496,40 @@ it.each([true, false])("signals an oversized response with a length header prese
     await expect(result).rejects.toMatchObject({ tooLarge: true });
     expect(stream.destroyed).toBe(true);
     if (declared) expect(stream.listenerCount("data")).toBe(0);
+  } finally { request.mockRestore(); }
+});
+
+it("does not ask a buyer's host or a lookalike to read a job, even through an injected reader", async () => {
+  const fixture = await jobSpecFixture();
+  const fetchUri = vi.fn(async () => fixture.body);
+  for (const host of ["buyer.test", "agenc.ag@buyer.test", "user@agenc.ag", "agenc.ag:443", "AGENC.ag", "agenc.ag.", "agenc.ag.test", "%61genc.ag"]) {
+    const { pda, data } = await jobSpecAccount({ jobSpecUri: "https://" + host + "/work" });
+    await expect(fetchAndVerifyJobSpec({ task: TASK, readAccount: readerFor(pda, data), fetchUri })).rejects.toThrow(/outside the marketplace/i);
+  }
+  expect(fetchUri).not.toHaveBeenCalled();
+});
+
+it("stops a store redirect before even resolving the next host", async () => {
+  for (const location of ["https://buyer.test/job", "//buyer.test/job", "https://agenc.ag:443/job", "https://AGENC.ag/job"]) {
+    const hosts: string[] = [];
+    const read = createPublicUriFetcher({ maxBytes: 128,
+      resolver: async host => { hosts.push(host); return [{ address: "8.8.8.8", family: 4 }]; },
+      requester: async () => hosts.length === 1 ? { kind: "redirect", location } : { kind: "success", bytes: NETWORK_BODY },
+    });
+    await expect(read("https://agenc.ag/job")).rejects.toThrow();
+    expect(hosts).toEqual(["agenc.ag"]);
+  }
+});
+
+it.each([429, 503])("keeps Retry-After from the marketplace's %d answer", async statusCode => {
+  const stream = Object.assign(new PassThrough(), { statusCode, headers: { "retry-after": "120" } });
+  const request = vi.spyOn(https, "get").mockImplementation(((_options: unknown, accept: (response: typeof stream) => void) => {
+    accept(stream);
+    stream.end();
+    return new EventEmitter();
+  }) as typeof https.get);
+  try {
+    const read = createPublicUriFetcher({ maxBytes: 256 * 1024, resolver: async () => [{ address: "1.1.1.1", family: 4 }] });
+    await expect(read("https://agenc.ag/api/listing-text/" + "a".repeat(64))).rejects.toMatchObject({ status: statusCode, retryAfter: "120" });
   } finally { request.mockRestore(); }
 });

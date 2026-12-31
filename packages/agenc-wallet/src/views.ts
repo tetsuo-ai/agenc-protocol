@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {} from "./service-usage.js";
 import { noPullRequestLink, onlyDeclines } from "@tetsuo-ai/agenc-worker";
 // Turn the journal's records into what a person reads.
@@ -18,6 +19,12 @@ import { FEE_HEADROOM_LAMPORTS, SOL_AMOUNT_WORDS, solText, type AmountWords } fr
 import { MAIN_REWARD_SHORT, REWARD_SHORT, usdcText } from "./token.js";
 import { lamportsToCents } from "./pricing.js";
 import type { ActivityRecord, ApprovalRecord, JobRecord } from "./store.js";
+
+/** Bind the button to the job, pointer, claim and submission that were shown. */
+export function deliverySource(job: JobRecord) {
+  const pointer = job.deliveryPointer;
+  return createHash("sha256").update(JSON.stringify([job.id, pointer?.hash, pointer?.dataBase64, pointer?.reviewKey])).digest("hex");
+}
 
 export function money(lamports: bigint | string, usdPerSol: number | null, mint?: string | null): Money {
   const value = typeof lamports === "bigint" ? lamports : BigInt(lamports);
@@ -416,10 +423,11 @@ export function jobView(
   // Turning a delivery down is a person's call.
   const page = job.terms?.contest ? contestPage(job) : null;
   const canTurnDown = !job.terms?.contest && buying && status === "delivered" && context.isOwner && (!job.tokenReward || job.mint === USDC_MINT);
-  const requiredFileNotice = status === "changes_requested" ? job.requiredFileChange
+  const unopened = !job.result && job.deliveryMiss?.why === "external" && job.deliveryMiss.hash === job.deliveryPointer?.hash;
+  const requiredFileNotice = unopened ? undefined : status === "changes_requested" ? job.requiredFileChange
     : status === "delivered" ? job.requiredFileWarning?.text : undefined;
-  const finalMissingFile = buying && status === "delivered" && finalFileMissing(job);
-  const waitingForOwner = buying && status === "delivered" && (!job.result?.verified || finalMissingFile) &&
+  const finalMissingFile = !unopened && buying && status === "delivered" && finalFileMissing(job);
+  const waitingForOwner = !unopened && buying && status === "delivered" && (!job.result?.verified || finalMissingFile) &&
     job.deliveryRead?.decision?.outcome === "needs_owner" && !job.deliveryRead.everReadable &&
     job.deliveryPointer && job.deliveryRead.key.startsWith(`${job.deliveryPointer.hash}:`);
   const round = Number((job.deliveryPointer?.reviewKey ?? job.deliveryRead?.key)?.split(":")[1]);
@@ -436,6 +444,7 @@ export function jobView(
     agentId: job.agentId,
     title: job.title,
     request: job.request,
+    ...(job.externalRequest && { externalRequest: job.externalRequest }),
     acceptance: [...job.acceptance],
     ...(page && { contestEntries: page.entries, contestNext: page.next, contestReleaseOpen: job.contestReleaseOpen ?? false,
       contestCancel: job.contestCancel ?? false, contestCleanup: job.contestCleanup ?? false, contestClaims: job.contestClaims ?? [],
@@ -477,10 +486,11 @@ export function jobView(
       ? null : { ...job.result, files: job.result.files ?? [] },
     // A delivery that is there but cannot be read says why, so the buyer is not left with only its fingerprint.
     ...(job.result === null && job.deliveryMiss && job.deliveryMiss.hash === job.deliveryPointer?.hash &&
-      { deliveryUnread: job.deliveryMiss.workerIssue === "too_large" ? "too_large" : job.deliveryMiss.workerIssue === "mismatch" ? "mismatch"
+      { ...(job.deliveryMiss.why === "external" && { externalDelivery: deliverySource(job) }),
+        deliveryUnread: job.deliveryMiss.workerIssue === "too_large" ? "too_large" : job.deliveryMiss.workerIssue === "mismatch" ? "mismatch"
         : status === "delivered" && job.deliveryMiss.why === "mismatch" ? "unreachable" : job.deliveryMiss.why }),
     ...(status === "delivered" && lack !== null && { deliveryLack: lack }),
-    ...(buying && job.deliveryRead && job.deliveryRead.checks.length > 0 && (status === "delivered" || job.deliveryRead.decision?.outcome === "turned_down") && {
+    ...(!unopened && buying && job.deliveryRead && job.deliveryRead.checks.length > 0 && (status === "delivered" || job.deliveryRead.decision?.outcome === "turned_down") && {
       deliveryRead: {
         state: job.deliveryRead.checks.at(-1)!.state,
         checkedAt: job.deliveryRead.checks.at(-1)!.at,

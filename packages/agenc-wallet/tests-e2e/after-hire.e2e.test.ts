@@ -212,6 +212,29 @@ it.each(["reject", "approve", "change"] as const)("refuses a signed %s for a sup
   await wallet.tick();
   // The other device took its local snapshot before any change, rejection or dispute.
   history.useLegacyReceipts();
+  // This device can find the note only on the seller's server.
+  if (action === "reject") {
+    let calls = 0;
+    const remote = createHostedServices({ publicFetcher: async uri => {
+      if (!uri.startsWith("https://read.invalid/")) throw Object.assign(Error("absent"), { status: 404 });
+      calls++;
+      return objects.get(uri.split("/").pop()!)!;
+    } });
+    const copy = await world.reopen({ dataDir: lateDir, services: { ...world.sandbox.services,
+      fetchFile: async () => null, fetchReviewEvidence: remote.fetchReviewEvidence! } });
+    try {
+      const row = (await copy.reviewRecord(job.id)).entries.at(-1)!;
+      expect(calls).toBe(0);
+      expect(row).toMatchObject({ action: "dispute", evidenceVerified: false, externalEvidence: expect.any(String) });
+      const open = { openEvidence: row.externalEvidence! };
+      await copy.reviewRecord(job.id, buyer.id, open);
+      await copy.reviewRecord(sellerJob.id, undefined, open);
+      expect(calls).toBe(0);
+      expect((await copy.reviewRecord(job.id, undefined, open)).entries.at(-1)).toMatchObject({ evidenceVerified: true, note: dispute.note });
+      expect((await copy.reviewRecord(job.id)).entries.at(-1)?.note).toBe(dispute.note);
+      expect(calls).toBe(1);
+    } finally { await copy.close(); }
+  }
   const lateReader = await world.reopen({ dataDir: lateDir });
   try {
     for (const id of [job.id, sellerJob.id]) {

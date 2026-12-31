@@ -650,7 +650,11 @@ async function fileContest(action: "winner" | "release", required?: typeof outpu
   const worker = await enter(task, hash, true, { body: zip, url: outside });
   const { sandbox, wallet } = world;
   if (action === "release") sandbox.advanceClock(job.terms!.contest!.releaseAt - await sandbox.chain.clusterTime());
-  const entry = (await wallet.getJob(job.id, true)).contestEntries![0]!;
+  const pending = (await wallet.getJob(job.id, true)).contestEntries![0]!;
+  expect(reads).toBe(0);
+  expect(pending.deliveryUnread).toBe("external");
+  const entry = (await wallet.openJobSource(job.id, pending.id)).contestEntries![0]!;
+  expect(reads).toBe(1);
   const input = { jobId: job.id, entryId: entry.id, action };
   const draft = async () => (await world.wallet.quoteContest(job.id, input)).contestQuote!;
   return { job, buyer, worker, entry, input, draft, reads: () => reads,
@@ -667,13 +671,16 @@ it("recovers a contest ZIP recorded as an address alone before the update", asyn
   serve(503);
   const wallet = world.wallet = await world.reopen();
   const read = async () => (await wallet.getJob(job.id, true)).contestEntries![0]!;
-  expect(await read()).toMatchObject({ fileCheckUnavailable: true });
-  await expect(draft()).rejects.toMatchObject({ code: "NOT_AVAILABLE", retryable: true });
-  serve(404);
-  const missing = await read();
-  expect(missing).toMatchObject({ deliveryUnread: "unpublished" });
-  expect(missing.fileCheckUnavailable).toBeUndefined();
+  const pending = await read();
+  expect(pending.deliveryUnread).toBe("external");
+  await expect(draft()).rejects.toThrow();
+  for (const status of [503, 404]) {
+    serve(status);
+    await expect(wallet.openJobSource(job.id, pending.id)).rejects.toThrow();
+    expect((await read()).deliveryUnread).toBe("external");
+  }
   serve(zip);
+  await wallet.openJobSource(job.id, pending.id);
   expect(await read()).toMatchObject({ file: { kind: "zip", bytes: zip.length } });
   expect((await draft()).proof).toBe(zipHash);
 });
@@ -687,8 +694,8 @@ it("keeps a known missing name on a contest ZIP during an outage", async () => {
 });
 
 it("refuses a contest ZIP confirmed through the bot's guarded owner call", async () => {
-  const hosted = createHostedServices({ publicFetcher: async () => zip });
-  const guarded = await GuardedWorld.start({ services: base => ({ ...base, fetchResult: hosted.fetchResult }) });
+  const guarded = await GuardedWorld.start({ services: base => ({ ...base, fetchResult: async ({ proofHashHex }) =>
+    proofHashHex === zipHash ? { uri: "https://agenc.ag/work.zip", file: { kind: "zip", bytes: zip.length } } : null }) });
   world = guarded.world;
   try {
     const { bot, agent } = await guarded.setUp();
@@ -698,7 +705,7 @@ it("refuses a contest ZIP confirmed through the bot's guarded owner call", async
     const task = job.task as Address;
     const [pointer] = await findTaskJobSpecPda({ task });
     const spec = getTaskJobSpecDecoder().decode((await world.sandbox.chain.readAccount(pointer))!);
-    const worker = await enter(task, Uint8Array.from(spec.jobSpecHash), true, { body: zip, url: outside });
+    const worker = await enter(task, Uint8Array.from(spec.jobSpecHash), true, { body: zip, url: "https://agenc.ag/work.zip" });
     const entryId = (await world.wallet.getJob(job.id, true)).contestEntries![0]!.id;
     const before = await world.balance(worker.authority);
     const q = (await guarded.owner.call("jobs.quoteContest", { jobId: job.id, entryId, action: "winner" })).job.contestQuote!;

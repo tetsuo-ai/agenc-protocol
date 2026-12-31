@@ -66,7 +66,7 @@ const WORKER = address("HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK");
 const WALLET = address("E5NfNsr4SxWf8wJtVH5m7WpujYzxT6f17CFqN6c51dWm");
 const NONE = address("11111111111111111111111111111111");
 const REWARD = 4_200_000n;
-const SPEC_URI = "https://specs.example/task.json";
+const SPEC_URI = "https://agenc.ag/task.json";
 
 const agent: WorkerAgent = {
   agentId: new Uint8Array(32).fill(9),
@@ -133,7 +133,7 @@ function claimData(claimedAt = 1_700_000_000n): Uint8Array {
 let heldJobSpec: () => Promise<Uint8Array> = async () => new Uint8Array();
 
 /** A worker holding a claim on TASK, whose work exits with an error every time. */
-async function heldJob(options: { instructions?:string; task?: Uint8Array; inARow?: number; acceptance?: string[] } = {}) {
+async function heldJob(options: { uri?: string; instructions?:string; task?: Uint8Array; inARow?: number; acceptance?: string[] } = {}) {
   const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-retries-"));
   const state = emptyState();
   state.openClaim = {
@@ -165,7 +165,7 @@ async function heldJob(options: { instructions?:string; task?: Uint8Array; inARo
           task: TASK,
           creator: CREATOR,
           jobSpecHash: digest.bytes,
-          jobSpecUri: SPEC_URI,
+          jobSpecUri: options.uri ?? SPEC_URI,
           createdAt: 1n,
           updatedAt: 1n,
           bump: 248,
@@ -1615,4 +1615,46 @@ describe("a round that is over", () => {
       expect(loadState(stateDir)).toMatchObject({ failedJobs: [], openClaim: { failures: 1, retryAt: expect.any(String) } });
     }
   });
+});
+
+it("keeps a claim from an earlier version until its owner opens the buyer's text, then finishes locally", async () => {
+  const { ctx, stateDir } = await heldJob({ uri: "https://buyer.test/text" });
+  const reader = vi.fn(ctx.fetchUri!);
+  ctx.fetchUri = reader;
+  ctx.config.executor = [process.execPath, "-e", "process.stdout.write('Finished work.')", "{prompt}"];
+  const submitTaskResult = vi.fn(async () => ({ signature: "delivered" }));
+  ctx.client = { submitTaskResult } as unknown as MarketplaceClient;
+  expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
+  expect(reader).not.toHaveBeenCalled();
+  expect(loadState(stateDir).openClaim?.failures).toBeUndefined();
+  const { heldJobText, OutsideJobText } = await import("../src/job-spec.js");
+  const source = await heldJobText(ctx, TASK).catch(error => error);
+  expect(source).toBeInstanceOf(OutsideJobText);
+  await heldJobText(ctx, TASK, source.key);
+  expect(reader).toHaveBeenCalledTimes(1);
+  expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "submitted" });
+  expect(reader).toHaveBeenCalledTimes(1);
+});
+
+it("resumes a job from its archived request without visiting the buyer", async () => {
+  const { ctx, stateDir } = await heldJob({ uri: "https://buyer.test/text" });
+  const saved = loadState(stateDir);
+  saved.openClaim!.jobEvidence = { request: "Write one line.", acceptance: [] };
+  saveState(stateDir, saved);
+  const reader = vi.fn(ctx.fetchUri!);
+  ctx.fetchUri = reader;
+  ctx.config.executor = [process.execPath, "-e", "process.stdout.write('Finished work.')", "{prompt}"];
+  ctx.client = { submitTaskResult: async () => ({ signature: "delivered" }) } as unknown as MarketplaceClient;
+  expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "submitted" });
+  expect(reader).not.toHaveBeenCalled();
+});
+
+it("lets a person finish with the earlier request saved by Market alone", async () => {
+  const { ctx } = await heldJob({ uri: "https://buyer.test/text" });
+  const reader = vi.fn(ctx.fetchUri!);
+  ctx.fetchUri = reader;
+  ctx.keptRequest = () => ({ request: "Write one line.", acceptance: [] });
+  const { ownResultTerms } = await import("../src/chosen-own.js");
+  expect(await ownResultTerms(ctx, TASK)).toMatchObject({ request: "Write one line.", acceptance: [] });
+  expect(reader).not.toHaveBeenCalled();
 });

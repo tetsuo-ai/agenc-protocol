@@ -36,16 +36,12 @@ function services(answer: (uri: string) => Promise<Uint8Array>, store: string | 
   return { hosted, asked };
 }
 
-describe("probeDelivery reads a delivery from the store and from an https pointer", () => {
-  it("returns a verified store copy while the worker address is still pending", async () => {
+describe("probeDelivery checks the stores without calling the worker", () => {
+  it("uses a verified store copy without starting a worker request", async () => {
     const worker = "https://worker.test/result";
-    let finish!: () => void;
-    const pending = new Promise<Uint8Array>((_, reject) => { finish = () => reject(statusError(503)); });
-    const { hosted } = services(async uri => uri === worker ? pending : bytes);
-    try {
-      const read = hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(worker) });
-      expect(await Promise.race([read, new Promise(resolve => setTimeout(resolve, 100))])).toMatchObject({ state: "readable" });
-    } finally { finish(); }
+    const { hosted, asked } = services(async () => bytes);
+    expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(worker) })).toMatchObject({ state: "readable" });
+    expect(asked).toEqual([storeUri]);
   });
 
   it("normalizes only the scheme of a worker address", async () => {
@@ -54,7 +50,7 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
       throw statusError(404);
     });
     const data = pointer("HTTPS://worker.test/Report");
-    expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: data })).toMatchObject({ state: "readable" });
+    expect(await hosted.fetchResult({ proofHashHex: proof, resultData: data, openExternal: true })).toMatchObject({ bytes });
   });
 
   it("is readable from the store's address for its fingerprint", async () => {
@@ -62,22 +58,22 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "readable" });
     expect(asked).toEqual([`${STORE}/artifacts/${proof}`]);
   });
-  it("is readable from an https pointer, and from the store when the pointer has nothing", async () => {
+  it("leaves the pointer alone with or without a copy", async () => {
     const first = services(async uri => { if (uri === storeUri) throw statusError(404); return bytes; });
-    expect(await first.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "readable" });
-    expect(first.asked).toEqual(["https://files.example/out.txt", storeUri]);
+    expect(await first.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unknown" });
+    expect(first.asked).toEqual([storeUri]);
     const second = services(async uri => { if (uri !== storeUri) throw statusError(404); return bytes; });
     expect(await second.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "readable" });
-    expect(second.asked).toEqual(["https://files.example/out.txt", `${STORE}/artifacts/${proof}`]);
+    expect(second.asked).toEqual([storeUri]);
   });
   it.each([404, 410])("is unreadable on a %s", async status => {
     const { hosted } = services(async () => { throw statusError(status); });
     expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unreadable" });
   });
-  it("is unreadable on an empty body and on a body that is not the fingerprint, from the worker's own pointer", async () => {
+  it("leaves bad worker bytes undecided until asked", async () => {
     for (const bad of [new Uint8Array(), new TextEncoder().encode("other")]) {
       const { hosted } = services(async uri => { if (uri === storeUri) throw statusError(404); return bad; });
-      expect((await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).state).toBe("unreadable");
+      expect((await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).state).toBe("unknown");
     }
   });
   it("is unknown on a 404 when the store cannot show that it still holds any file", async () => {
@@ -87,9 +83,9 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     await new Promise(resolve => setTimeout(resolve, 5));
     expect(await gone.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unknown" });
   });
-  it("counts a worker's own address that answers 503 as unreadable when the store says 404 and still holds a file", async () => {
+  it("leaves worker availability unknown on a confirmed store miss", async () => {
     const { hosted } = services(async uri => { throw statusError(uri === storeUri ? 404 : 503); });
-    expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unreadable" });
+    expect(await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unknown" });
   });
   it("keeps a worker's own address that answers 503 unknown when the store itself is not known to answer", async () => {
     const { hosted } = services(async () => { throw statusError(503); });
@@ -104,10 +100,10 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
     expect((await hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unknown");
     expect((await services(async () => { throw new Error("ECONNRESET"); }).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unknown");
   });
-  it("judges the worker alone only without stores and accepts a registry copy after a worker error", async () => {
+  it("does not ask a worker even without stores and accepts a registry copy", async () => {
     const input = { proofHashHex: proof, resultData: pointer("https://registry.test/worker") };
     const worker = services(async () => new Uint8Array(), null);
-    expect((await worker.hosted.probeDelivery!(input)).state).toBe("unreadable");
+    expect((await worker.hosted.probeDelivery!(input)).state).toBe("unknown");
     const unavailable = services(async () => { throw statusError(503); }, null);
     expect((await unavailable.hosted.probeDelivery!(input)).state).toBe("unknown");
     for (const answer of [404, 503, bytes]) {
@@ -119,24 +115,22 @@ describe("probeDelivery reads a delivery from the store and from an https pointe
           return answer;
         },
       });
-      expect((await hosted.probeDelivery!(input)).state).toBe(answer === 404 ? "unreadable" : answer === 503 ? "unknown" : "readable");
+      expect((await hosted.probeDelivery!(input)).state).toBe(typeof answer === "number" ? "unknown" : "readable");
       const miss: string[] = [];
       const read = await hosted.fetchResult({ ...input, onMiss: why => miss.push(why) });
-      expect(read?.bytes ?? miss[0]).toEqual(answer === 404 ? "unpublished" : answer === 503 ? "unreachable" : bytes);
+      expect(read?.bytes ?? miss[0]).toEqual(typeof answer === "number" ? "external" : bytes);
     }
   });
   it("is unknown without a store to ask, and unreadable when the pointer names another delivery in a store", async () => {
     expect((await services(async () => bytes, null).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).state).toBe("unknown");
     expect((await services(async () => bytes).hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("f".repeat(64)) })).state).toBe("unreadable");
   });
-  it("counts bad content from the store's own address as unknown, but from the worker's pointer as unreadable", async () => {
+  it("leaves bad store content unknown with either pointer", async () => {
     for (const bad of [new Uint8Array(), new TextEncoder().encode("a placeholder page")]) {
       const own = services(async () => bad);
       expect(await own.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer(proof) })).toMatchObject({ state: "unknown" });
-      // The worker's pointer gave bad content and the store has nothing: the worker's fault.
       const theirs = services(async uri => { if (uri === storeUri) throw statusError(404); return bad; });
-      expect(await theirs.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unreadable" });
-      // The worker's pointer is bad and the store's copy is bad too: the store's fault is not ruled out.
+      expect(await theirs.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).toMatchObject({ state: "unknown" });
       const both = services(async () => bad);
       expect((await both.hosted.probeDelivery!({ proofHashHex: proof, resultData: pointer("https://files.example/out.txt") })).state).toBe("unknown");
     }
@@ -223,16 +217,16 @@ describe("a fresh wallet has fixed store objects as its control", () => {
     expect(await probe(hosted)).toMatchObject({ state: "unknown" });
     expect(asked.some(a => a.startsWith("fixed:"))).toBe(false);
   });
-  it("leaves an https pointer that answers readable as it is, without asking the fixed names", async () => {
+  it("leaves an outside pointer undecided without asking the fixed names", async () => {
     const { hosted, asked } = fresh((_, i) => fixedBytes[i]!, async uri => { if (uri === storeUri) throw statusError(404); return bytes; });
-    expect(await probe(hosted, "https://files.example/out.txt")).toMatchObject({ state: "readable" });
+    expect(await probe(hosted, "https://files.example/out.txt")).toMatchObject({ state: "unknown" });
     expect(asked.some(a => a.startsWith("fixed:"))).toBe(false);
   });
 });
 
 const outside = "https://provider.test/download";
 const cap = 16 * 1024 ** 2;
-const inputFor = (body: Uint8Array) => ({ proofHashHex: createHash("sha256").update(body).digest("hex"), resultData: pointer(outside) });
+const inputFor = (body: Uint8Array) => ({ proofHashHex: createHash("sha256").update(body).digest("hex"), resultData: pointer(outside), openExternal: true });
 
 it("keeps only size and kind for a verified provider file, never raising either store's limit", async () => {
   const body = Buffer.alloc(cap, 65);
@@ -280,9 +274,9 @@ it("distinguishes oversize, wrong files, a replacement web page and a missing de
       if (uri === outside && body) return body;
       throw statusError(404);
     });
-    const check = await hosted.probeDelivery!(input);
-    expect(check.state).toBe("unreadable");
-    expect(check.workerIssue).toBe(issue);
+    let detail: string | undefined;
+    expect(await hosted.fetchResult({ ...input, onMiss: (_, why) => { detail = why; } })).toBeNull();
+    expect(detail).toBe(issue);
   }
 });
 
@@ -314,12 +308,47 @@ it("counts the queue in each file's 30 seconds, including a stalled download", a
       calls++;
       options!.signal.addEventListener("abort", () => reject(Error("timeout")));
     }) });
-    const read = () => hosted.probeDelivery!(inputFor(bytes));
+    const read = async () => {
+      let issue: string | undefined;
+      await hosted.fetchResult({ ...inputFor(bytes), onMiss: (_, why) => { issue = why; } });
+      return issue;
+    };
     const pending = [read(), read(), read()];
     await vi.advanceTimersByTimeAsync(29_999);
     expect(calls).toBe(2);
     await vi.advanceTimersByTimeAsync(1);
-    expect((await Promise.all(pending)).map(answer => answer.workerIssue)).toEqual(Array(3).fill("unreachable"));
+    expect(await Promise.all(pending)).toEqual(Array(3).fill("unreachable"));
     expect(calls).toBe(2);
   } finally { vi.useRealTimers(); }
+});
+
+it("asks the stores before the worker, even with permission, and leaves an unopened delivery undecided", async () => {
+  const uri = "https://worker.test/delivery";
+  const input = { proofHashHex: proof, resultData: pointer(uri) };
+  for (const copy of ["store", "registry", "worker"]) {
+    const asked: string[] = [];
+    const hosted = createHostedServices({ artifactBaseUrl: STORE, artifactRegistryUrl: "https://registry.test",
+      publicFetcher: async address => {
+        asked.push(address);
+        if (address === uri || address.startsWith("https://" + copy + ".")) return bytes;
+        throw statusError(404);
+      } });
+    const misses: string[] = [];
+    const probe = await hosted.probeDelivery!(input);
+    const result = await hosted.fetchResult({ ...input, onMiss: why => misses.push(why) });
+    expect(asked).not.toContain(uri);
+    expect(probe.state).toBe(copy === "worker" ? "unknown" : "readable");
+    expect(result?.bytes ?? misses[0]).toEqual(copy === "worker" ? "external" : bytes);
+    expect((await hosted.fetchResult({ ...input, openExternal: true }))?.bytes).toEqual(bytes);
+    expect(asked.filter(a => a === uri)).toHaveLength(copy === "worker" ? 1 : 0);
+  }
+});
+
+it("checks the spelling of a delivery address before normalizing its scheme", async () => {
+  for (const uri of ["HTTPS://agenc.ag/File", "https://Agenc.ag/File", "https://agenc.ag:443/File", "https://u@agenc.ag/File",
+    "https://agenc.ag./File", "https://agenc.ag.test/File", " https://agenc.ag/File"]) {
+    const { hosted, asked } = services(async () => bytes, null);
+    expect(await hosted.fetchResult({ proofHashHex: proof, resultData: pointer(uri) }), uri).toBeNull();
+    expect(asked).toEqual([]);
+  }
 });

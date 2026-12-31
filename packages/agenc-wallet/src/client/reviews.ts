@@ -69,6 +69,7 @@ export interface ReviewEntry {
   bond: Money | null;
   evidenceUri?: string;
   evidenceVerified?: boolean;
+  externalEvidence?: string;
   hash: string;
   at: number;
   deadline: number | null;

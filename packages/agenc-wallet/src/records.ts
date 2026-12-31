@@ -534,9 +534,10 @@ function summarize(sellers: Iterable<Seller>): MarketRecord {
 /** A single bounded pass, also used to inspect progress on very long histories. */
 export async function readMarketRecord(source: RecordSource, rows: readonly RecordRow[]): Promise<MarketRecord> {
   const sellers: Seller[] = [];
+  const round = Symbol();
   await readSellers(source, rows, {
     order: () => [], cooling: () => false,
-    list: ({ agent }) => source.services.finishedJobs!(agent as Address),
+    list: ({ agent }) => source.services.finishedJobs!(agent as Address, undefined, round),
     publish: seller => sellers.push(seller),
   });
   return summarize(sellers);
@@ -651,6 +652,7 @@ export function createRecordKeeper(source: RecordSource, now: () => number = Dat
         remaining = new Set(priority.filter(agent => !cooling(agent)));
         for (const agent of remaining) if (known.get(agent)?.failed) known.delete(agent);
         const unchanged = new Set<string>();
+        const round = Symbol();
         reading = readFor("display", () => readSellers(reader, rows, {
           order: () => priority,
           cooling,
@@ -665,7 +667,7 @@ export function createRecordKeeper(source: RecordSource, now: () => number = Dat
               return cached.tasks;
             }
             if (cooling(agent)) return [];
-            const tasks = await source.services.finishedJobs!(agent as Address, facts.finished);
+            const tasks = await source.services.finishedJobs!(agent as Address, facts.finished, round);
             lists.set(agent, { facts, tasks, keys: asked.get(agent)!, at: now() });
             return tasks;
           },

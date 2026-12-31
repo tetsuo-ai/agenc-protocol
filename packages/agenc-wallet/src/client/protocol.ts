@@ -323,7 +323,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
     params: { jobId: string; quoteId: string; approve: boolean; shown?: import("./job-exchange.js").ShownDelivery; checkedFile?: string };
     result: { job: JobView };
   };
-  "jobs.get": { params: { jobId: string }; result: { job: JobView } };
+  "jobs.get": { params: { jobId: string; openSource?: string }; result: { job: JobView } };
   /** Complete verified delivery, including text beyond the list preview. */
   "jobs.delivery": { params: { jobId: string; entryId?: string }; result: { result: JobResult } };
   /**
@@ -357,7 +357,7 @@ export interface WalletMethods extends ConnectionMethods, MoneyMethods, ListingM
     };
     result: { job: JobView };
   };
-  "jobs.reviewRecord": { params: { jobId: string; termsOnly?: boolean; before?: string }; result: import("./reviews.js").ReviewRecord };
+  "jobs.reviewRecord": { params: { jobId: string; openEvidence?: string; termsOnly?: boolean; before?: string }; result: import("./reviews.js").ReviewRecord };
   "jobs.draftReview": {
     params: { jobId: string; action: import("./reviews.js").ReviewAction; note: string; attachments?: import("./reviews.js").ReviewAttachment[] };
     result: { draft: import("./reviews.js").ReviewDraft };

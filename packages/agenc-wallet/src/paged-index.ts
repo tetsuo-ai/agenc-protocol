@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { WalletError } from "./errors.js";
-import { record } from "./hosted-http.js";
+import { record, type JsonResponse } from "./hosted-http.js";
 
-export type ReadJson = (path: string, timeout: number) => Promise<{ status: number; body: unknown }>;
+export type ReadJson = (path: string, timeout: number) => Promise<JsonResponse>;
 
 class IndexChanged extends WalletError {
   constructor() { super("NETWORK", "The marketplace list changed while loading. Try again."); }

@@ -49,7 +49,8 @@ export {
   type ExecutorResult,
 } from "./executor.js";
 export {
-  fetchAndVerifyJobSpec,
+  fetchAndVerifyJobSpec, heldJobText, OutsideJobText, OUTSIDE_JOB,
+  AGENC_CONTENT_HOSTS, isAgencContentUri, fetchListingText, LISTING_TEXT_BYTES,
   createPublicUriFetcher,
   isDefiniteHttpRefusal,
   isPublicIpAddress,

@@ -2,6 +2,8 @@
 // size, time and numbers.
 import { SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, SolanaError, type RpcTransport } from "@solana/kit";
 
+import { isAgencContentUri } from "./job-spec.js";
+
 type Request = Parameters<RpcTransport>[0];
 
 /**
@@ -87,7 +89,7 @@ export function httpTransport(url: string, observe?: (headers: Headers) => void)
     const time = AbortSignal.timeout(most.ms);
     try {
       const response = await fetch(url, {
-        method: "POST", headers: { accept: "application/json", "content-type": "application/json; charset=utf-8" },
+        method: "POST", redirect: isAgencContentUri(url) ? "error" : "follow", headers: { accept: "application/json", "content-type": "application/json; charset=utf-8" },
         body: requestText(payload), signal: signal ? AbortSignal.any([signal, time]) : time,
       });
       observe?.(response.headers);

@@ -61,7 +61,7 @@ it("leaves a job alone whose text says nothing about the work, before it is clai
         constraintHash: new TextEncoder().encode("agenc-manual-validation-v2-seed!"), rewardAmount: 4_200_000n, maxWorkers: 1, currentWorkers: 0, status: TaskStatus.Open, taskType: TaskType.Exclusive,
         createdAt: 1n, deadline: 0n, completedAt: 0n, escrow: NONE, result: new Uint8Array(64), completions: 0, requiredCompletions: 1, bump: 250, protocolFeeBps: 100, dependsOn: NONE,
         dependencyType: DependencyType.Data, minReputation: 0, rewardMint: null, operator: NONE, operatorFeeBps: 0, reserved: new Uint8Array(16), referrer: NONE, referrerFeeBps: 0 })],
-      [spec, getTaskJobSpecEncoder().encode({ task: TASK, creator: CREATOR, jobSpecHash: bytes, jobSpecUri: "https://specs.example/task.json", createdAt: 1n, updatedAt: 1n, bump: 248, reserved: new Uint8Array(7) })],
+      [spec, getTaskJobSpecEncoder().encode({ task: TASK, creator: CREATOR, jobSpecHash: bytes, jobSpecUri: "https://agenc.ag/task.json", createdAt: 1n, updatedAt: 1n, bump: 248, reserved: new Uint8Array(7) })],
     ]);
     const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-brief-")), events: WorkerLogEvent[] = [];
     saveState(stateDir, emptyState());

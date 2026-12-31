@@ -275,6 +275,7 @@ async function buildContext(
     dryRun,
     taskThreadTransport: taskThread.createContentTransport({
       baseUrl: config.taskThreadBaseUrl,
+      fetchImpl: (url, init) => fetch(url, { ...init, redirect: "error" }),
     }),
     findSettlementSignature: (task, worker) =>
       findVerifiedSettlementSignature(rpc, task, undefined, worker, async () => {

@@ -163,6 +163,15 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
     return known;
   };
   const owner = (session: Session): boolean => session.role === "owner";
+  // Agent calls, paired installations and the bot's guarded owner channel are never a press in Desktop.
+  const sourceKey = (session: Session, value: unknown) => {
+    if (value === undefined) return;
+    if (!owner(session) || session.connection || session.agentId !== null || wallet.ownerGuard)
+      throw new WalletError("NOT_ALLOWED", "Only the person using Market can open this file.");
+    if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))
+      throw new WalletError("BAD_REQUEST", "Open the job again.");
+    return value;
+  };
   const scope = (session: Session): string | undefined => session.agentId ?? undefined;
   const purchaseTerms = (p:{privateCommitment?:string;childPolicyDigest?:string;listingAgreement?:unknown})=>{
     if ((p.privateCommitment!==undefined || p.childPolicyDigest!==undefined || p.listingAgreement!==undefined) &&
@@ -381,9 +390,11 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
       return { job: await wallet.decideContest(text(params.jobId, "job"), text(params.quoteId, "quote"),
         params.approve === true, params.shown, params.checkedFile) };
     },
-    "jobs.get": async (params, session) => ({
-      job: await wallet.getJob(text(params.jobId, "job"), owner(session), scope(session)),
-    }),
+    "jobs.get": async (params, session) => {
+      const key = sourceKey(session, params.openSource);
+      const id = text(params.jobId, "job");
+      return { job: key ? await wallet.openJobSource(id, key) : await wallet.getJob(id, owner(session), scope(session)) };
+    },
     "jobs.delivery": async (params, session) => ({
       result: await wallet.jobDelivery(text(params.jobId, "job"), owner(session), scope(session), params.entryId),
     }),
@@ -442,7 +453,10 @@ function handlers(wallet: AgencWallet, grants: ConnectionGrants | null, options:
         throw new WalletError("NOT_ALLOWED", "Only the owner can review this public request.");
       return { job: await featureCall(wallet, "approveBoundPost", params) };
     },
-    "jobs.reviewRecord": (params, session) => wallet.reviewRecord(text(params.jobId, "job"), scope(session), params),
+    "jobs.reviewRecord": (params, session) => {
+      sourceKey(session, params.openEvidence);
+      return wallet.reviewRecord(text(params.jobId, "job"), scope(session), params);
+    },
     "jobs.draftReview": async (params, session) => ({
       draft: await wallet.draftReview(text(params.jobId, "job"), params.action, params.note, params.attachments, scope(session)),
     }),

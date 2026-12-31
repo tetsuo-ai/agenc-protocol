@@ -10,7 +10,7 @@ import { sendClaimOperation } from "./claim-operation.js";
 import { requiresExtraRoom } from "./public-job.js";
 import { roomBlocker, roomRequirements, missingPullRequest, onlyDeclines, type RoomAccess } from "./room-requirements.js";
 import { jobTried, ONE_TRY_OVER } from "./one-job.js";
-import { parseJobBrief, programBrief } from "./job-brief.js";
+import { briefDeliverable, parseJobBrief, programBrief } from "./job-brief.js";
 // The worker runtime: ensureRegistered → find claim candidates (ONE at a time — the
 // worker never holds more than one open claim) → verify the job spec against
 // its on-chain hash → claim → execute via the operator's own coding-agent CLI
@@ -86,7 +86,8 @@ import {
   runExecutor,
 } from "./executor.js";
 import {
-  fetchAndVerifyJobSpec,
+  fetchAndVerifyJobSpec, heldJobText, OutsideJobText, OUTSIDE_JOB,
+  isAgencContentUri, fetchListingText, LISTING_TEXT_BYTES, createPublicUriFetcher,
   fetchAndVerifyContent,
   isDefiniteHttpRefusal,
   JobSpecError,
@@ -105,6 +106,8 @@ import {
 } from "./result.js";
 import {
   acquireStateLock,
+  readJobEvidence,
+  type JobEvidence,
   bytesToHex,
   hexToBytes,
   loadState,
@@ -294,6 +297,8 @@ export type WorkerContext = {
   log: WorkerLogger;
   /** Preview mode: list/verify but never sign anything. */
   dryRun?: boolean;
+  /** A verified request archived by the host of a job this agent already holds. */
+  keptRequest?: (task: Address) => JobEvidence | undefined;
   /** Injectable job-spec fetcher (tests). */
   fetchUri?: UriFetcher;
   /** Trusted resolver for agenc:// job-spec content addresses (embedders only). */
@@ -2633,6 +2638,10 @@ async function listingMetadataForTask(
   // substitute new promises. Content-addressed hosting can retrieve the old one.
   const sameHash = Buffer.from(account.specHash).equals(Buffer.from(hash));
   const uri = sameHash ? account.specUri : `agenc://job-spec/sha256/${Buffer.from(hash).toString("hex")}`;
+  if (!isAgencContentUri(uri) && !(uri.startsWith("agenc:") && ctx.resolveAgencUri)) {
+    const { bytes } = await fetchListingText(hashHex(hash), ctx.fetchUri ?? createPublicUriFetcher({ maxBytes: LISTING_TEXT_BYTES }));
+    return bytes;
+  }
   const verified = await fetchAndVerifyContent({
     task,
     jobSpecHash: hash,
@@ -2819,7 +2828,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
         ? formatDiagnosticError(error)
         : `job-spec error: ${formatDiagnosticError(error)}`;
     ctx.log({ event: "task.job-spec-rejected", task, reason });
-    return { status: "skipped", task, reason, unread: true };
+    return { status: "skipped", task, reason: error instanceof OutsideJobText ? OUTSIDE_JOB : reason, unread: true };
   }
 
   // Revision-4 hires have no buyer commitment and must be cancelled/re-hired;
@@ -4013,14 +4022,17 @@ export async function resumeOpenClaim(
   let verified: VerifiedJobSpec;
   let listingMetadata: Uint8Array | null;
   try {
-    verified = await fetchAndVerifyJobSpec({
-      task,
-      readAccount: ctx.readAccount,
-      ...(ctx.fetchUri !== undefined ? { fetchUri: ctx.fetchUri } : {}),
-      ...(ctx.resolveAgencUri !== undefined
-        ? { resolveAgencUri: ctx.resolveAgencUri }
-        : {}),
-    });
+    try {
+      verified = await heldJobText(ctx, task);
+    } catch (error) {
+      if (!(error instanceof OutsideJobText)) throw error;
+      // Earlier versions archived the verified instructions and checks, not the transport envelope.
+      const kept = readJobEvidence(ctx.stateDir, marker) ?? ctx.keptRequest?.(task);
+      if (!kept?.request) return { status: "held", task };
+      const brief = { title: marker.title, instructions: kept.request, acceptance: kept.acceptance,
+        ...(kept.terms && { deliverable: briefDeliverable(kept.terms) }) };
+      verified = { jobSpecUri: error.uri, jobSpecHash: error.hash, content: Buffer.from(JSON.stringify(brief)) };
+    }
     const binding = await hireBindingForClaim(ctx, task, agent.agentPda);
     if (binding.rejection !== null) throw new JobSpecError(binding.rejection);
     listingMetadata = await listingMetadataForTask(ctx, task, decodedTask, binding.listing);

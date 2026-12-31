@@ -12,7 +12,7 @@ import { DELIVERY_UNREAD_WORDS, type DeliveryUnread, type JobTerms } from "./cli
 import { createHash } from "node:crypto";
 import type { Address, KeyPairSigner } from "@solana/kit";
 import { MISSING_STATUSES, probeCandidates, type FetchedResult, type ReadCheck } from "./delivery-readability.js";
-import { createPublicUriFetcher, isDefiniteHttpRefusal, JobSpecUnreachableError, RELEASE_LANDING_MARGIN_SECS, type UploadFetch, type UriFetcher } from "@tetsuo-ai/agenc-worker";
+import { AGENC_CONTENT_HOSTS, isAgencContentUri, createPublicUriFetcher, isDefiniteHttpRefusal, JobSpecUnreachableError, RELEASE_LANDING_MARGIN_SECS, type UploadFetch, type UriFetcher } from "@tetsuo-ai/agenc-worker";
 import { taskThread, values } from "@tetsuo-ai/marketplace-sdk";
 import { abortableTransport, usesScopedRequests } from "./transport-scope.js";
 import { WalletError } from "./errors.js";
@@ -178,7 +178,7 @@ export interface MarketServices {
    * its own record on the chain (records.ts). Throws when the list cannot be
    * read right now. Absent where the network keeps no such list.
    */
-  finishedJobs?(provider: Address, completed?: number): Promise<string[]>;
+  finishedJobs?(provider: Address, completed?: number, round?: symbol): Promise<string[]>;
   /**
    * Attestation signers this wallet accepts besides the cluster's own
    * moderation authority, most preferred first.
@@ -223,8 +223,8 @@ export interface MarketServices {
     resultData: Uint8Array;
     onMiss?: (why: DeliveryMiss, workerIssue?: ReadCheck["workerIssue"]) => void;
     confirmMissing?: boolean;
-    /** A payment for a file shown at the provider's address must check that same address. */
-    providerOnly?: boolean;
+    /** Only the person's explicit read or confirmation of this delivery may contact its host. */
+    openExternal?: boolean;
     /** Only for an explicit Save. Previews and payment checks get metadata alone. */
     includeFileBytes?: boolean;
   }): Promise<FetchedResult | null>;
@@ -255,7 +255,7 @@ export interface MarketServices {
    * lost connection, a timeout, a file over the size cap). Used only by the read-back of published evidence.
    */
   probeFile?(sha256Hex: string, timeoutMs: number): Promise<FileProbe>;
-  fetchReviewEvidence?(uri: string, hash: string): Promise<Uint8Array | null>;
+  fetchReviewEvidence?(uri: string, hash: string, openExternal?: boolean): Promise<Uint8Array | null>;
   /**
    * A verified copy anywhere wins. Otherwise the configured stores decide.
    */
@@ -425,14 +425,23 @@ export function sha256Hex(bytes: Uint8Array): string {
 }
 
 /** Read the text a provider wrote into the fixed 64-byte result slot. */
-export function decodeResultPointer(resultData: Uint8Array): string {
+function rawResultPointer(resultData: Uint8Array): string {
   let end = resultData.length;
   while (end > 0 && resultData[end - 1] === 0) end -= 1;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(resultData.subarray(0, end)).trim().replace(/^https:\/\//i, "https://");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(resultData.subarray(0, end));
   } catch {
     return "";
   }
+}
+
+export function decodeResultPointer(data: Uint8Array): string {
+  return rawResultPointer(data).trim().replace(/^https:\/\//i, "https://");
+}
+
+/** The saved address is normalized for display. Only the exact original spelling can name a store. */
+export function isOutsideDelivery(data: Uint8Array, uri?: string | null): boolean {
+  return !!uri && uri === decodeResultPointer(data) && !isAgencContentUri(rawResultPointer(data));
 }
 
 /** Why a delivery could not be read (`fetchResult`'s `onMiss`), as `JobView.deliveryUnread` says it. */
@@ -443,6 +452,7 @@ export type DeliveryMiss = DeliveryUnread;
  * from, or not what its provider recorded, is not "try again" (0.1.23).
  */
 export function deliveryMissError(why: DeliveryMiss | undefined): WalletError {
+  if (why === "external") return new WalletError("NOT_ALLOWED", DELIVERY_UNREAD_WORDS.external);
   return why === "unpublished" || why === "mismatch"
     ? new WalletError("NOT_FOUND", DELIVERY_UNREAD_WORDS[why])
     : new WalletError("NETWORK", "The delivery could not be fetched right now. Try again in a moment.");
@@ -549,7 +559,7 @@ export interface HostedServicesOptions {
   detailsWaitMs?: number;
   /** Total time one catalog scan may occupy a request. */
   catalogTimeoutMs?: number;
-  /** Least time between two reads of a provider's finished jobs. Default 1.2 seconds. */
+  /** Least time between two reads of a provider's finished jobs. Default 400 ms. */
   finishedGapMs?: number;
   now?: () => number;
 }
@@ -683,8 +693,7 @@ export const FIXED_STORE_OBJECTS: Readonly<Record<string, readonly string[]>> = 
 };
 
 /** Where AgenC itself keeps job texts and deliveries. What is read from there is still checked against the chain. */
-export const AGENC_CONTENT_HOSTS: ReadonlySet<string> = new Set(
-  [DEFAULT_SITE_URL, "https://marketplace.agenc.tech", ...Object.keys(FIXED_STORE_OBJECTS)].map(url => new URL(url).hostname));
+export { AGENC_CONTENT_HOSTS };
 
 /** Marketplace services backed by the public AgenC endpoints. */
 export function createHostedServices(options: HostedServicesOptions = {}): MarketServices {
@@ -772,23 +781,26 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
     }
     return false;
   }
-  // Role comes from the source of the address, even when the worker names a path on a store's host.
-  async function readDelivery(hash: string, data: Uint8Array, confirmMissing: boolean, providerOnly = false, includeFileBytes = false) {
+  async function readDelivery(hash: string, data: Uint8Array, confirmMissing: boolean, openExternal = false, includeFileBytes = false) {
     const pointer = decodeResultPointer(data);
     const digest = digestFromPointer(pointer);
-    const stores = artifactBaseUrl !== null || artifactRegistryUrl !== null;
-    const valid = HEX64.test(hash);
+    const valid = HEX64.test(hash) && (digest === null || digest === hash);
     const sources: string[] = [];
-    const worker = /^https:\/\//.test(pointer);
-    if (valid && (digest === null || digest === hash)) {
-      if (worker) sources.push(pointer);
-      if (!providerOnly && artifactBaseUrl !== null) sources.push(`${artifactBaseUrl}/artifacts/${hash}`);
-      if (!providerOnly && artifactRegistryUrl !== null) sources.push(`${artifactRegistryUrl}/${hash}`);
-    }
-    return probeCandidates(sources, hash, ownStoreFetcher, valid && stores
+    if (valid && artifactBaseUrl !== null) sources.push(`${artifactBaseUrl}/artifacts/${hash}`);
+    if (valid && artifactRegistryUrl !== null) sources.push(`${artifactRegistryUrl}/${hash}`);
+    const pointed = valid && pointer.startsWith("https://") && !sources.includes(pointer);
+    const external = pointed && isOutsideDelivery(data, pointer);
+    if (pointed && !external) sources.push(pointer);
+    const stored = sources.length;
+    if (external && openExternal) sources.push(pointer);
+    const answer = await probeCandidates(sources, hash, ownStoreFetcher, HEX64.test(hash) && (artifactBaseUrl || artifactRegistryUrl)
       ? { state: "unreadable", reason: "the pointer names another delivery" }
       : { state: "unknown", reason: "there is no delivery address to check" },
-      (_, i) => !worker || i > 0, confirmMissing && artifactBaseUrl !== null ? storeControl : undefined, providerFetcher, includeFileBytes);
+      (_, i) => i < stored, confirmMissing && !external && artifactBaseUrl !== null ? storeControl : undefined, providerFetcher, includeFileBytes);
+    // No answer from a place we did not ask is evidence against the worker.
+    if (!answer.result && external && !openExternal)
+      return { state: "unknown" as const, reason: DELIVERY_UNREAD_WORDS.external, external: true as const };
+    return answer;
   }
   const storeControl = async (): Promise<boolean> => {
     if (artifactBaseUrl === null) return false;
@@ -910,10 +922,15 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
         await publishReviewBytes(this, signer, data, options);
       },
     } : {}),
-    async fetchReviewEvidence(uri, hash) {
-      if (!uri.startsWith("https://")) return null;
-      const bytes = await publicFetcher(uri);
-      return sha256Hex(bytes) === hash ? bytes : null;
+    async fetchReviewEvidence(uri, hash, openExternal = false) {
+      if (!HEX64.test(hash) || !/^https:\/\//i.test(uri)) return null;
+      const store = await probeFile(hash);
+      if (store.state === "found") return store.bytes;
+      const registry = await readRegistry(hash);
+      if (registry?.state === "found") return registry.bytes;
+      if (!openExternal && !isAgencContentUri(uri)) return null;
+      const answer = await readFileAt(publicFetcher, uri, hash);
+      return answer.state === "found" ? answer.bytes : null;
     },
     async trustedModerators() {
       return [(await attestorInfo()).moderator];
@@ -1117,10 +1134,10 @@ export function createHostedServices(options: HostedServicesOptions = {}): Marke
       return answer;
     },
 
-    async fetchResult({ proofHashHex, resultData, onMiss, confirmMissing = false, providerOnly, includeFileBytes }) {
-      const answer = await readDelivery(proofHashHex, resultData, confirmMissing, providerOnly, includeFileBytes);
+    async fetchResult({ proofHashHex, resultData, onMiss, confirmMissing = false, openExternal, includeFileBytes }) {
+      const answer = await readDelivery(proofHashHex, resultData, confirmMissing, openExternal, includeFileBytes);
       if (answer.result) return answer.result;
-      onMiss?.(answer.state === "unreadable" ? "unpublished" : answer.badContent ? "mismatch" : "unreachable", answer.workerIssue);
+      onMiss?.(answer.external ? "external" : answer.state === "unreadable" ? "unpublished" : answer.badContent ? "mismatch" : "unreachable", answer.workerIssue);
       return null;
     },
 

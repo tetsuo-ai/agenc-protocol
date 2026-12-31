@@ -4,10 +4,13 @@
 // `jobSpecUri`. The worker resolves a full job-spec envelope, canonicalizes its
 // payload with the SDK's normative `json-stable-v1` contract, and FAILS CLOSED
 // unless that payload hash equals both the envelope's integrity hash and the
-// on-chain commitment. Public http(s) is supported directly. `agenc://` is
+// on-chain commitment. Only the marketplace is contacted automatically. `agenc://` is
 // supported only through an explicitly injected trusted resolver and never as
 // an empty-content bypass. Every other scheme is refused outright.
-import { timingSafeEqual } from "node:crypto";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { loadState } from "./state.js";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { promises as dns } from "node:dns";
 import http from "node:http";
 import https from "node:https";
@@ -27,6 +30,30 @@ export type UriFetcher = (uri: string, options?: { signal: AbortSignal }) => Pro
 
 /** Cap on downloaded job-spec size (bytes). */
 export const DEFAULT_MAX_JOB_SPEC_BYTES = 64 * 1024;
+
+export const AGENC_CONTENT_HOSTS: ReadonlySet<string> = new Set([
+  "agenc.ag", "marketplace.agenc.tech", "hppmdbethfb8gze5.public.blob.vercel-storage.com",
+]);
+
+// Compare the authority as written. URL alone folds case, decodes names and drops :443.
+export function isAgencContentUri(uri: string, hosts = AGENC_CONTENT_HOSTS): boolean {
+  const match = /^https:\/\/([a-z0-9.-]+)(?:[/?#]|$)/.exec(uri);
+  return !!match && hosts.has(match[1]!) && !/[\s\\]/.test(uri);
+}
+
+export const LISTING_TEXT_BYTES = 256 * 1024;
+
+/** The public route serves the committed bytes themselves, without the publication envelope. */
+export async function fetchListingText(hash: string, read: UriFetcher) {
+  if (!/^[0-9a-f]{64}$/.test(hash)) throw new JobSpecError("Invalid service fingerprint.");
+  const bytes = await read("https://agenc.ag/api/listing-text/" + hash);
+  if (!bytes.length || bytes.length > LISTING_TEXT_BYTES || createHash("sha256").update(bytes).digest("hex") !== hash)
+    throw new JobSpecError("The service description does not match.");
+  const payload: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  if (!isJsonObject(payload) || ("integrity" in payload && "payload" in payload))
+    throw new JobSpecError("Invalid service description.");
+  return { bytes, payload };
+}
 
 /** Maximum redirects followed by the hardened default downloader. */
 export const DEFAULT_MAX_JOB_SPEC_REDIRECTS = 5;
@@ -54,6 +81,7 @@ export class JobSpecError extends Error {
   override name = "JobSpecError";
   /** The HTTP status the host answered with, when the failure is an answer (not a lost connection). */
   status?: number;
+  retryAfter?: string;
   /** The declared or received body exceeded the caller's byte limit. */
   tooLarge?: true;
 }
@@ -341,14 +369,15 @@ export function defaultPinnedRequester(options: {
           }
           return;
         }
-        if (status < 200 || status >= 300) {
+        if (status !== 200) {
           response.resume();
           const answer = `${status} ${response.statusMessage ?? ""}`.trim();
-          reject(
-            isDefiniteHttpRefusal(status)
-              ? httpFailure(new JobSpecError(`job-spec download refused: ${answer}`), status)
-              : httpFailure(new JobSpecUnreachableError(`job-spec download failed: ${answer}`), status),
-          );
+          const error = isDefiniteHttpRefusal(status)
+            ? new JobSpecError(`job-spec download refused: ${answer}`)
+            : new JobSpecUnreachableError(`job-spec download failed: ${answer}`);
+          if ((status === 429 || status === 503) && response.headers["retry-after"])
+            error.retryAfter = response.headers["retry-after"];
+          reject(httpFailure(error, status));
           return;
         }
         const declared = response.headers["content-length"];
@@ -421,6 +450,8 @@ export function createPublicUriFetcher(options: {
     } catch {
       throw new JobSpecError(`job-spec URI is not a valid URL: ${JSON.stringify(uri)}`);
     }
+    const trusted = options.firstPartyHosts && isAgencContentUri(uri, options.firstPartyHosts)
+      ? options.firstPartyHosts : undefined;
     // One wall-clock budget covers DNS, every redirect, and body streaming.
     const timeout = AbortSignal.timeout(30_000);
     const signal = request ? AbortSignal.any([timeout, request.signal]) : timeout;
@@ -430,7 +461,7 @@ export function createPublicUriFetcher(options: {
       if (options.httpsOnly && current.protocol !== "https:") throw new JobSpecError("This download requires HTTPS.");
       let address: ResolvedAddress;
       try {
-        address = await withAbort(resolvePublicAddress(current, resolver, options.firstPartyHosts), signal);
+        address = await withAbort(resolvePublicAddress(current, resolver, trusted), signal);
       } catch (error) {
         if (error instanceof JobSpecError) throw error;
         if (request?.signal.aborted) throw new JobSpecUnreachableError("job-spec download cancelled");
@@ -464,8 +495,16 @@ export function createPublicUriFetcher(options: {
         throw new JobSpecError(`job-spec download exceeded ${maxRedirects} redirects`);
       }
       try {
-        current = new URL(response.location, current);
-      } catch {
+        const next = new URL(response.location, current);
+        const location = response.location;
+        // Allow a path on this host. Never carry trust to a new authority or a spelling URL normalizes.
+        if (next.origin !== current.origin || /[\s\\]/.test(location) ||
+            (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(location) &&
+              !location.startsWith(current.origin + "/") && !location.startsWith("//" + current.host + "/")))
+          throw new JobSpecError("Refusing a redirect to another host.");
+        current = next;
+      } catch (error) {
+        if (error instanceof JobSpecError) throw error;
         throw new JobSpecError(
           `job-spec redirect has an invalid Location: ${JSON.stringify(response.location)}`,
         );
@@ -610,7 +649,7 @@ async function verifyJobSpecEnvelope(
 export async function fetchAndVerifyJobSpec(options: {
   task: Address;
   readAccount: AccountReader;
-  /** Trusted http(s) injection seam. The default fetcher is public-network-only. */
+  /** The transport is called only after checking the address. */
   fetchUri?: UriFetcher;
   /** Trusted resolver for canonical agenc:// content addresses. No default exists. */
   resolveAgencUri?: UriFetcher;
@@ -682,6 +721,7 @@ export async function fetchAndVerifyContent(options: {
       );
     }
   } else if (url.protocol === "http:" || url.protocol === "https:") {
+    if (!isAgencContentUri(jobSpecUri)) throw new OutsideJobText(task, jobSpecHash, jobSpecUri);
     validateFetchUrl(url);
     // `fetchUri` is an explicit trusted injection seam for embedders/tests.
     // The built-in path is public-network-only and pins validated DNS answers.
@@ -712,4 +752,48 @@ export async function fetchAndVerifyContent(options: {
 
   const content = await verifyJobSpecEnvelope(task, envelopeBytes, jobSpecHash);
   return { jobSpecHash, jobSpecUri, content };
+}
+
+export const OUTSIDE_JOB = "The buyer keeps this job outside the marketplace. Market cannot open or take it.";
+
+/** A refused read is distinct from a network failure. It never uses up a held job's retries. */
+export class OutsideJobText extends JobSpecError {
+  readonly key: string;
+  constructor(readonly task: Address, readonly hash: Uint8Array, readonly uri: string) {
+    super(OUTSIDE_JOB);
+    this.key = createHash("sha256").update(task).update(hash).update(uri).digest("hex");
+  }
+}
+
+type HeldReader = { stateDir: string; readAccount: AccountReader; fetchUri?: UriFetcher; resolveAgencUri?: UriFetcher };
+const keptText = (ctx: HeldReader, source: OutsideJobText) => join(ctx.stateDir, "job-" + source.key + ".json");
+
+/** Only the existing claim may use the checked local copy. New claims always go through fetchAndVerifyJobSpec. */
+export async function heldJobText(ctx: HeldReader, task: Address, openKey?: string): Promise<VerifiedJobSpec> {
+  try {
+    return await fetchAndVerifyJobSpec({ task, readAccount: ctx.readAccount,
+      ...(ctx.fetchUri && { fetchUri: ctx.fetchUri }), ...(ctx.resolveAgencUri && { resolveAgencUri: ctx.resolveAgencUri }) });
+  } catch (source) {
+    if (!(source instanceof OutsideJobText)) throw source;
+    const claim = loadState(ctx.stateDir).openClaim;
+    if (claim?.task !== task) throw source;
+    const path = keptText(ctx, source);
+    let bytes: Uint8Array;
+    try {
+      bytes = readFileSync(path);
+    } catch {
+      if (openKey !== source.key || !/^https:\/\//i.test(source.uri)) throw source;
+      validateFetchUrl(new URL(source.uri));
+      const read = ctx.fetchUri ?? createPublicUriFetcher({ maxBytes: DEFAULT_MAX_JOB_SPEC_BYTES, httpsOnly: true });
+      bytes = await read(source.uri);
+    }
+    if (bytes.length > DEFAULT_MAX_JOB_SPEC_BYTES) throw new JobSpecError("The job text is too large.");
+    const content = await verifyJobSpecEnvelope(task, bytes, source.hash);
+    if (openKey === source.key) {
+      const temp = path + "." + randomUUID();
+      writeFileSync(temp, bytes, { flag: "wx", mode: 0o600, flush: true });
+      renameSync(temp, path);
+    }
+    return { jobSpecHash: source.hash, jobSpecUri: source.uri, content };
+  }
 }

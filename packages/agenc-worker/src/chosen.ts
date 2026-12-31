@@ -18,6 +18,7 @@ import {
 } from "./runtime.js";
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
 import { bytesToHex, hexToBytes, loadState, saveState, type SubmissionIntent } from "./state.js";
+import { OUTSIDE_JOB } from "./job-spec.js";
 import { decodeHostedBrief } from "./hosted-brief.js";
 import { roomForJob } from "./room-work.js";
 import { oneLook, type Seen } from "./one-look.js";
@@ -169,6 +170,7 @@ const eligibilityReasons = {
   registration: ["Register this worker before requesting a claim.", false],
   held: ["Finish or release the worker's current job before choosing another.", true],
   funds: ["This worker's own money cannot cover the claim deposit and rent for this task. Give the agent money in Market, then list again.", false],
+  outside: [OUTSIDE_JOB, false],
   policy: ["This task does not meet the worker's verified job or spending requirements.", false],
   unavailable: ["Market could not verify this task or simulate the claim. Try again.", true],
   released: ["This agent gave this job back, so it cannot take the same job again.", false],
@@ -295,6 +297,7 @@ async function inspect(context: WorkerContext, agent: WorkerAgent, task: Address
       // read's (0.1.23: T10 read "could not verify this task" while the room's check said why). Its own sentence for
       // people is the host's to say: what it found is kept outside the wallet.
       if (outcome.status === "skipped" && outcome.room) return refused("room");
+      if (outcome.status === "skipped" && outcome.reason === OUTSIDE_JOB) return refused("outside");
       // A bot that works by hand tells its owner why: the text lies where this computer cannot open it.
       if (outcome.status === "skipped" && outcome.unread && ctx.byHand) return refused("unavailable", TEXT_UNREAD);
       if (outcome.status === "skipped" && outcome.reason === TOO_LITTLE_TIME) return refused("late");
@@ -416,7 +419,7 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
         bytes += size;
       } else {
         const listing = page.orders.get(batch[at]!);
-        if (leftOut.length < LEFT_OUT_MAX) leftOut.push({ ...result.eligibility, ...result.seen, ...(listing && { listing }) });
+        if ((ctx.byHand || result.eligibility.code === "outside") && leftOut.length < LEFT_OUT_MAX) leftOut.push({ ...result.eligibility, ...result.seen, ...(listing && { listing }) });
         if ("shortLamports" in result) {
           shortJobs++;
           if (needed === null || result.shortLamports! < needed) needed = result.shortLamports!;
@@ -430,7 +433,7 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
   }
   const shortOfMoney: ShortOfMoneyJobs | undefined = needed === null ? undefined : { jobs: shortJobs, neededLamports: needed.toString() };
   return { jobs, next: index >= page.addresses.length ? null : current * PAGE_SPAN + index,
-    ...(ctx.byHand && leftOut.length > 0 && { leftOut }),
+    ...(leftOut.length > 0 && { leftOut }),
     ...(neededUsdc !== null && { shortOfUsdc: { jobs: usdcJobs, add: money(neededUsdc, USDC_MINT).display } }),
     ...(relisted && { relisted: true as const }), ...(shortOfMoney && { shortOfMoney }) };
 }
@@ -477,7 +480,7 @@ export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signa
   }
   if (result.status === "held") return;
   if (result.status === "skipped" && result.reason === TOO_LITTLE_TIME) throw notTakeable("late");
-  if (result.status === "skipped" && (result.reason === SHARED_JOB || result.reason === SHARE_TO_RECORD)) throw new ChosenWorkRefused(result.reason, false);
+  if (result.status === "skipped" && (result.reason === SHARED_JOB || result.reason === SHARE_TO_RECORD || result.reason === OUTSIDE_JOB)) throw new ChosenWorkRefused(result.reason, false);
   // Taken, closed or past its time since its card was quoted: the words the jobs list gives for it.
   if (result.status === "skipped" && result.reason === "no-longer-open") {
     const eligibility = await takeableNow(ctx, agent, task).catch(() => null);
