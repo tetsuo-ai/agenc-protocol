@@ -1417,6 +1417,7 @@ export async function verifyPublishedJobSpec(stored) { globalThis.__agencCoreVer
       const verified = await fetchAndVerifyJobSpec({
         task,
         readAccount: async () => new Uint8Array(encodedTaskJobSpec),
+        outsideTexts: true,
         fetchUri: async (uri) => {
           expect(uri).toBe(hosted.jobSpecUri);
           return envelope;

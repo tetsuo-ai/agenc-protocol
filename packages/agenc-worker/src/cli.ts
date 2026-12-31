@@ -273,6 +273,8 @@ async function buildContext(
     stateDir: config.stateDir,
     log: logLine,
     dryRun,
+    // Buyers may keep their job texts on servers of their own (`agenc init` sets that up). Whoever runs this worker reads them there.
+    outsideTexts: true,
     taskThreadTransport: taskThread.createContentTransport({
       baseUrl: config.taskThreadBaseUrl,
       fetchImpl: (url, init) => fetch(url, { ...init, redirect: "error" }),

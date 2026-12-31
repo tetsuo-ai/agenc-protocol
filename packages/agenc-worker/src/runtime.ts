@@ -303,6 +303,8 @@ export type WorkerContext = {
   fetchUri?: UriFetcher;
   /** Trusted resolver for agenc:// job-spec content addresses (embedders only). */
   resolveAgencUri?: UriFetcher;
+  /** The operator of the public worker accepts texts on the buyers' own servers. Market never does. */
+  outsideTexts?: boolean;
   /** The embedder's own fetch for the result uploader. */
   uploadFetch?: UploadFetch;
   readReviewArtifact?: (hash: string) => Promise<Uint8Array | null>;
@@ -2638,12 +2640,13 @@ async function listingMetadataForTask(
   // substitute new promises. Content-addressed hosting can retrieve the old one.
   const sameHash = Buffer.from(account.specHash).equals(Buffer.from(hash));
   const uri = sameHash ? account.specUri : `agenc://job-spec/sha256/${Buffer.from(hash).toString("hex")}`;
-  if (!isAgencContentUri(uri) && !(uri.startsWith("agenc:") && ctx.resolveAgencUri)) {
+  if (!ctx.outsideTexts && !isAgencContentUri(uri) && !(uri.startsWith("agenc:") && ctx.resolveAgencUri)) {
     const { bytes } = await fetchListingText(hashHex(hash), ctx.fetchUri ?? createPublicUriFetcher({ maxBytes: LISTING_TEXT_BYTES }));
     return bytes;
   }
   const verified = await fetchAndVerifyContent({
     task,
+    ...(ctx.outsideTexts && { outsideTexts: true }),
     jobSpecHash: hash,
     jobSpecUri: uri,
     ...(ctx.fetchUri === undefined ? {} : { fetchUri: ctx.fetchUri }),
@@ -2817,6 +2820,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     verified = await fetchAndVerifyJobSpec({
       task,
       readAccount: ctx.readAccount,
+      ...(ctx.outsideTexts && { outsideTexts: true }),
       ...(ctx.fetchUri !== undefined ? { fetchUri: ctx.fetchUri } : {}),
       ...(ctx.resolveAgencUri !== undefined
         ? { resolveAgencUri: ctx.resolveAgencUri }
@@ -4775,7 +4779,7 @@ export async function takeOverForgottenClaims(ctx: WorkerContext, agent: WorkerA
     const data = await readTask(ctx, task);
     if (data === null) continue;
     const [spec, hire] = await Promise.all([
-      fetchAndVerifyJobSpec({ task, readAccount: ctx.readAccount, ...(ctx.fetchUri && { fetchUri: ctx.fetchUri }), ...(ctx.resolveAgencUri && { resolveAgencUri: ctx.resolveAgencUri }) }).catch(() => null),
+      fetchAndVerifyJobSpec({ task, readAccount: ctx.readAccount, ...(ctx.outsideTexts && { outsideTexts: true }), ...(ctx.fetchUri && { fetchUri: ctx.fetchUri }), ...(ctx.resolveAgencUri && { resolveAgencUri: ctx.resolveAgencUri }) }).catch(() => null),
       // Whether it is an order has to be known only where the owner chooses one kind of job and not the other.
       hireBindingForClaim(ctx, task, agent.agentPda).catch(error => {
         if (ctx.byHand || waitsForChoice(ctx, true) === waitsForChoice(ctx, false)) return null;

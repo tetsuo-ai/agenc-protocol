@@ -433,6 +433,8 @@ export function createPublicUriFetcher(options: {
    * address: for these hosts alone, over https on its own port, that is accepted. Absent: public addresses only.
    */
   firstPartyHosts?: ReadonlySet<string>;
+  /** Follow a redirect to another public host. Every hop is resolved and checked anew. Absent: this host only. */
+  crossHost?: boolean;
 }): UriFetcher {
   if (!Number.isSafeInteger(options.maxBytes) || options.maxBytes <= 0) {
     throw new JobSpecError("job-spec byte cap must be a positive safe integer");
@@ -498,9 +500,9 @@ export function createPublicUriFetcher(options: {
         const next = new URL(response.location, current);
         const location = response.location;
         // Allow a path on this host. Never carry trust to a new authority or a spelling URL normalizes.
-        if (next.origin !== current.origin || /[\s\\]/.test(location) ||
+        if (!options.crossHost && (next.origin !== current.origin || /[\s\\]/.test(location) ||
             (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(location) &&
-              !location.startsWith(current.origin + "/") && !location.startsWith("//" + current.host + "/")))
+              !location.startsWith(current.origin + "/") && !location.startsWith("//" + current.host + "/"))))
           throw new JobSpecError("Refusing a redirect to another host.");
         current = next;
       } catch (error) {
@@ -653,6 +655,8 @@ export async function fetchAndVerifyJobSpec(options: {
   fetchUri?: UriFetcher;
   /** Trusted resolver for canonical agenc:// content addresses. No default exists. */
   resolveAgencUri?: UriFetcher;
+  /** The operator of the public worker accepts texts on the buyers' own servers. Market never does. */
+  outsideTexts?: boolean;
   maxBytes?: number;
 }): Promise<VerifiedJobSpec> {
   const { task, readAccount } = options;
@@ -688,6 +692,7 @@ export async function fetchAndVerifyContent(options: {
   jobSpecUri: string;
   fetchUri?: UriFetcher;
   resolveAgencUri?: UriFetcher;
+  outsideTexts?: boolean;
   maxBytes?: number;
 }): Promise<VerifiedJobSpec> {
   const { task, jobSpecHash, jobSpecUri } = options;
@@ -721,11 +726,12 @@ export async function fetchAndVerifyContent(options: {
       );
     }
   } else if (url.protocol === "http:" || url.protocol === "https:") {
-    if (!isAgencContentUri(jobSpecUri)) throw new OutsideJobText(task, jobSpecHash, jobSpecUri);
+    const outside = !isAgencContentUri(jobSpecUri);
+    if (outside && !options.outsideTexts) throw new OutsideJobText(task, jobSpecHash, jobSpecUri);
     validateFetchUrl(url);
     // `fetchUri` is an explicit trusted injection seam for embedders/tests.
     // The built-in path is public-network-only and pins validated DNS answers.
-    const fetchUri = options.fetchUri ?? createPublicUriFetcher({ maxBytes });
+    const fetchUri = options.fetchUri ?? createPublicUriFetcher({ maxBytes, ...(outside && { crossHost: true }) });
     try {
       envelopeBytes = await fetchUri(jobSpecUri);
     } catch (error) {
@@ -765,13 +771,13 @@ export class OutsideJobText extends JobSpecError {
   }
 }
 
-type HeldReader = { stateDir: string; readAccount: AccountReader; fetchUri?: UriFetcher; resolveAgencUri?: UriFetcher };
+type HeldReader = { stateDir: string; readAccount: AccountReader; fetchUri?: UriFetcher; resolveAgencUri?: UriFetcher; outsideTexts?: boolean };
 const keptText = (ctx: HeldReader, source: OutsideJobText) => join(ctx.stateDir, "job-" + source.key + ".json");
 
 /** Only the existing claim may use the checked local copy. New claims always go through fetchAndVerifyJobSpec. */
 export async function heldJobText(ctx: HeldReader, task: Address, openKey?: string): Promise<VerifiedJobSpec> {
   try {
-    return await fetchAndVerifyJobSpec({ task, readAccount: ctx.readAccount,
+    return await fetchAndVerifyJobSpec({ task, readAccount: ctx.readAccount, ...(ctx.outsideTexts && { outsideTexts: true }),
       ...(ctx.fetchUri && { fetchUri: ctx.fetchUri }), ...(ctx.resolveAgencUri && { resolveAgencUri: ctx.resolveAgencUri }) });
   } catch (source) {
     if (!(source instanceof OutsideJobText)) throw source;

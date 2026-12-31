@@ -509,6 +509,33 @@ it("does not ask a buyer's host or a lookalike to read a job, even through an in
   expect(fetchUri).not.toHaveBeenCalled();
 });
 
+it("reads a buyer's own server for whoever runs the public worker", async () => {
+  const fixture = await jobSpecFixture();
+  const fetchUri = vi.fn(async () => fixture.body);
+  const { pda, data } = await jobSpecAccount({ jobSpecUri: "https://buyer.test/work" });
+  const verified = await fetchAndVerifyJobSpec({ task: TASK, readAccount: readerFor(pda, data), fetchUri, outsideTexts: true });
+  expect(verified.content).toEqual(fixture.canonicalPayload);
+  expect(fetchUri).toHaveBeenCalledExactlyOnceWith("https://buyer.test/work");
+});
+
+it("follows a redirect to another public host only where that is allowed, and never into a private network", async () => {
+  const away = (location: string, address: string, crossHost?: boolean) => {
+    const hosts: string[] = [];
+    const read = createPublicUriFetcher({ maxBytes: 128, ...(crossHost && { crossHost }),
+      resolver: async host => { hosts.push(host); return [{ address: hosts.length === 1 ? "8.8.8.8" : address, family: 4 }]; },
+      requester: async () => hosts.length === 1 ? { kind: "redirect", location } : { kind: "success", bytes: NETWORK_BODY },
+    });
+    return { hosts, answer: read("https://buyer.test/job") };
+  };
+  const followed = away("https://files.buyer.test/job", "1.1.1.1", true);
+  expect(await followed.answer).toEqual(NETWORK_BODY);
+  expect(followed.hosts).toEqual(["buyer.test", "files.buyer.test"]);
+  await expect(away("https://files.buyer.test/job", "10.0.0.7", true).answer).rejects.toThrow(/non-public/);
+  const refused = away("https://files.buyer.test/job", "1.1.1.1");
+  await expect(refused.answer).rejects.toThrow(/redirect/);
+  expect(refused.hosts).toEqual(["buyer.test"]);
+});
+
 it("stops a store redirect before even resolving the next host", async () => {
   for (const location of ["https://buyer.test/job", "//buyer.test/job", "https://agenc.ag:443/job", "https://AGENC.ag/job"]) {
     const hosts: string[] = [];
