@@ -6,12 +6,17 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPublicCatalog } from "../src/public-discovery.js";
+import { createHash } from "node:crypto";
+import { publicSettlements } from "../src/record-cache.js";
+import { AgencWallet } from "../src/wallet.js";
 import { RPC_UNITS, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
 import { createHostedServices, type CatalogRow, type MarketServices } from "../src/services.js";
-import { getAddressDecoder, type Address } from "@solana/kit";
+import { getAddressDecoder, getAddressEncoder, getBase58Decoder, type Address } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
-  findAgentStatsPda,
+  findAgentStatsPda, findTaskPda, findHireRecordPda, getHireRecordEncoder,
+  getAcceptTaskResultInstructionDataEncoder, getDistributeGhostShareInstructionDataEncoder,
+  REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, getProtocolConfigDecoder, getProtocolConfigEncoder,
   getAgentRegistrationEncoder,
   getAgentStatsEncoder,
   getHireRatingEncoder,
@@ -31,7 +36,7 @@ import {
   type RecordRow,
   type RecordSource,
 } from "../src/records.js";
-import { HistoryGoesOn, type SettlementFacts } from "../src/settlement.js";
+import { HistoryGoesOn, readSettlementFacts, type SettlementHistoryRpc, type SettlementFacts } from "../src/settlement.js";
 import { NO_FIRST_PARTY, type FirstParty } from "../src/trust.js";
 import { USDC } from "../src/token.js";
 import { describeService } from "../src/client/discovery-tool.js";
@@ -847,7 +852,7 @@ describe("seller records as they arrive", () => {
       expect(text).not.toContain(BUYER);
       expect(text).not.toContain(OWNER);
       expect(text).toContain(task);
-      for (const damaged of ["{", text.replace(LISTING, OTHER_LISTING), text + " ".repeat(512 * 1024)]) {
+      for (const damaged of ["{", text.replace(LISTING, OTHER_LISTING), text + " ".repeat(7 * 1024 * 1024)]) {
         writeFileSync(file, damaged);
         await start();
       }
@@ -890,7 +895,8 @@ it("reuses unchanged evidence and reads a new completion inside the hosted list'
     if (keys.includes(a)) batches++;
     return read(keys);
   };
-  input.services = createHostedServices({ now: () => now, finishedGapMs: 0, fetchImpl: async () => {
+  input.services = createHostedServices({ now: () => now, finishedGapMs: 0, fetchImpl: async url => {
+    if (String(url).includes("/api/settlements")) return new Response(null, { status: 400 });
     lists++;
     return Response.json({ total: jobs.length, items: jobs.map(pda => ({ pda, status: "settled", providerAgent: PROVIDER })) });
   } });
@@ -993,4 +999,356 @@ it("adds matches below the open page when a minimum number of jobs is set", asyn
   expect(next.pending).toBeFalsy();
   expect((await search({ ...query, orderCursor: next.recordCursor! })).services[0]?.listing).toBe(OTHER_LISTING);
   expect((await search(query)).services[0]?.listing).toBe(LISTING);
+});
+
+const markerOf = (creator = BUYER, status = TaskStatus.Completed) => Uint8Array.from(getTaskMarkerEncoder().encode({
+  creator, status, flags: 0, closedAt: 1n, reserved: new Uint8Array(6),
+}));
+const signatureOf = (i: number) => getBase58Decoder().decode(new Uint8Array(64).fill(i + 1));
+const sale = (pda: Address, i: number, worker: Address | null = PROVIDER) => ({
+  pda, worker, creator: BUYER, lamports: String(PRICE), rewardMint: null as Address | null,
+  settledAtUnix: 1800000000 - i, settleSignature: signatureOf(i),
+});
+
+it("counts 190 jobs for 28 sellers including five shared prizes, then checks only the newest 24 payments once", async () => {
+  const calls: Record<string, number> = {};
+  const count = (name: string) => calls[name] = (calls[name] ?? 0) + 1;
+  const costs = () => Object.entries(calls).reduce((sum, [name, n]) => ({
+    calls: sum.calls + n, units: sum.units + (RPC_UNITS[name] ?? 1) * n,
+  }), { calls: 0, units: 0 });
+  const rows = Array.from({ length: 28 }, (_, i) =>
+    offer({ listing: at(60 + i), providerAgent: at(20 + i), specHashHex: SPEC }, 100 - i));
+  const jobs: ReturnType<typeof sale>[] = [];
+  const accounts: Array<[Address, Uint8Array]> = [];
+  const transactions = new Map<string, unknown>();
+  for (let i = 0; i < 190; i++) {
+    const taskId = new Uint8Array(32).fill(i);
+    const [task] = await findTaskPda({ taskId, creator: BUYER });
+    const row = rows[i < 157 ? 0 : 1 + (i - 157) % 27]!;
+    const mint = i >= 5 && i % 2 ? USDC : null;
+    accounts.push([task, i < 150 ? markerOf() : taskData({ mint })]);
+    if (i >= 150 && i < 170) accounts.push([(await findHireRecordPda({ task }))[0],
+      Uint8Array.from(getHireRecordEncoder().encode({ task, listing: row.listing, designatedProvider: row.providerAgent,
+        operator: SYSTEM, operatorFeeBps: 0, referrer: SYSTEM, referrerFeeBps: 0, bump: 0 }))]);
+    for (const worker of [row.providerAgent, ...(i < 5 ? [rows[i + 1]!.providerAgent] : [])]) {
+      const job = { ...sale(task, jobs.length, worker), rewardMint: mint };
+      jobs.push(job);
+      const ix = i < 5 ? getDistributeGhostShareInstructionDataEncoder() : getAcceptTaskResultInstructionDataEncoder();
+      const keys = Array<Address>(i < 5 ? 14 : 21).fill(PROGRAM);
+      keys[0] = task;
+      keys[5] = worker;
+      keys[8] = BUYER;
+      if (mint) keys[18] = mint;
+      const amounts = Buffer.alloc(24);
+      amounts.writeBigUInt64LE(PRICE * 19n / 20n);
+      amounts.writeBigUInt64LE(PRICE / 20n, 8);
+      const event = Buffer.concat([Uint8Array.from(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR),
+        taskId, Uint8Array.from(getAddressEncoder().encode(worker)), amounts]);
+      transactions.set(job.settleSignature, {
+        transaction: { signatures: [job.settleSignature], message: { instructions: [
+          { programId: PROGRAM, accounts: keys, data: getBase58Decoder().decode(ix.encode({})) },
+        ] } },
+        meta: { err: null, logMessages: [`Program ${PROGRAM} invoke [1]`, `Program data: ${event.toString("base64")}`, `Program ${PROGRAM} success`] },
+      });
+    }
+  }
+  for (const { providerAgent } of rows) accounts.push([providerAgent, agentData(OWNER,
+    { finished: jobs.filter(j => j.worker === providerAgent).length })]);
+  const { source } = await world({ accounts, settled: {} });
+  const { chain } = source();
+  const raw = chain.readRawAccounts;
+  chain.readRawAccounts = async keys => {
+    for (let i = 0; i < keys.length; i += 100) count("getMultipleAccounts");
+    return raw(keys);
+  };
+  const gpa = chain.gpa as import("@tetsuo-ai/marketplace-sdk").ProgramAccountsTransport;
+  const scan = gpa.getProgramAccounts;
+  gpa.getProgramAccounts = async query => { count("getProgramAccounts"); return scan(query); };
+  chain.readAccountInfo = async () => {
+    count("getAccountInfo");
+    return { owner: PROGRAM, lamports: 1n, executable: false, data: Uint8Array.from(getProtocolConfigEncoder().encode({
+      ...getProtocolConfigDecoder().decode(new Uint8Array(4096)), protocolFeeBps: 500,
+    })) };
+  };
+  chain.getMinimumBalanceForRentExemption = async () => { count("getMinimumBalanceForRentExemption"); return 1n; };
+  const reads: string[] = [];
+  const rpc: SettlementHistoryRpc = {
+    getSignaturesForAddress: task => ({ send: async () => {
+      count("getSignaturesForAddress");
+      // A posted request has a payment, delivery, claim and posting in its history.
+      return [jobs.find(j => j.pda === task)!.settleSignature, "delivery", "claim", "posting"]
+        .map(signature => ({ signature, err: null }));
+    } }),
+    getTransaction: signature => ({ send: async () => {
+      count("getTransaction");
+      reads.push(signature);
+      return transactions.get(signature) ?? null;
+    } }),
+  };
+  chain.findSettlement = (task, creator, options) => readSettlementFacts(rpc, task, creator, options);
+  const site: string[] = [];
+  const services = createHostedServices({ finishedGapMs: 0, fetchImpl: async url => {
+    const { pathname, search, searchParams } = new URL(String(url));
+    site.push(pathname + search);
+    if (pathname === "/api/settlements") return Response.json({ items: [...jobs].reverse() });
+    const items = jobs.slice(-40).filter(j => j.worker === searchParams.get("provider"))
+      .map(j => ({ ...j, providerAgent: j.worker, status: "settled" }));
+    return Response.json({ items, total: items.length });
+  } });
+  services.listServices = async () => rows;
+  const dir = mkdtempSync(join(tmpdir(), "paid-jobs-"));
+  const start = () => createPublicCatalog({ ...chain, transferFeeLamports: 5000n }, services,
+    { solUsd: async () => 100 }, Date.now, join(dir, "market-public-settlements.json"));
+  try {
+    for (const restart of [false, true]) {
+      const search = start();
+      const first = await search({ limit: 50 });
+      const local = { limit: 50, recordCursor: first.recordCursor! };
+      const page = await vi.waitFor(async () => {
+        const page = await search(local);
+        expect(page.services.filter(s => s.record === "ready")).toHaveLength(28);
+        return page;
+      });
+      const total = page.services.reduce((n, s) => n + s.offeredBy!.jobsDone, 0);
+      if (!restart) {
+        console.log("First Hire page", calls, costs(), { site: site.length, total });
+        expect(costs().calls).toBeLessThanOrEqual(12);
+        expect(site).toEqual(["/api/settlements?limit=500"]);
+        expect(reads).toEqual([]);
+      }
+      expect(total).toBe(195);
+      expect(page.services.reduce((n, s) => n + s.jobsDone, 0)).toBe(20);
+      const firstSeller = () => page.services.find(s => s.provider === rows[0]!.providerAgent)!;
+      expect(firstSeller().offeredBy).toMatchObject({ jobsDone: 157, paidUsdc: { lamports: String(76n * PRICE) } });
+      const open = { ...local, proveListing: rows[0]!.listing };
+      const before = costs().calls;
+      await vi.waitFor(async () => {
+        const proved = await search(open);
+        expect(proved.proving).toBeFalsy();
+        expect(proved.services.find(s => s.provider === rows[0]!.providerAgent)?.offeredBy?.jobsDone).toBe(157);
+        expect(reads).toHaveLength(24);
+      });
+      expect(reads).toEqual(jobs.filter(j => j.worker === rows[0]!.providerAgent).slice(0, 24).map(j => j.settleSignature));
+      expect((await search(open)).proving).toBeFalsy();
+      expect(costs().calls - before).toBe(restart ? 0 : 24);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+describe("public payment evidence", () => {
+  const tasks = Array.from({ length: 10 }, (_, i) => at(25 + i));
+  const [a, b, c, d, e, f, g, h] = tasks as [Address, Address, Address, Address, Address, Address, Address, Address];
+  const paid = { worker: PROVIDER, priceLamports: PRICE, feeLamports: PRICE / 20n, listing: null };
+  async function market(count: number, reply: (url: URL) => Response | Promise<Response>) {
+    const { source, accounts } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: count })],
+      ...tasks.map(task => [task, markerOf()] as [Address, Uint8Array])] });
+    const input = source();
+    let now = 0;
+    const paths: string[] = [];
+    input.services = createHostedServices({ now: () => now, finishedGapMs: 0, fetchImpl: async path => {
+      const url = new URL(String(path));
+      paths.push(url.pathname + url.search);
+      return reply(url);
+    } });
+    const keeper = createRecordKeeper(input, () => now);
+    const read = async () => (await keeper.read([ROW], 5000, 400)).record!;
+    const record = () => keeper.peek([ROW]).record!;
+    return { input, accounts, paths, keeper, record, read, advance: (ms: number) => { now += ms; } };
+  }
+
+  it("uses buyer and completion checks, the open price, distinct tasks, and no self purchases", async () => {
+    const rows = [
+      { ...sale(a, 0), listing: LISTING }, sale(a, 0),
+      { ...sale(b, 1), lamports: "9000", feeLamports: "900", rewardMint: USDC },
+      { ...sale(c, 2), lamports: "3", feeLamports: "1", rewardMint: USDC },
+      sale(d, 3), sale(e, 4), sale(f, 5), { ...sale(g, 6), creator: OWNER }, sale(h, 7),
+    ];
+    const { input, accounts, read } = await market(8, () => Response.json({ items: rows }));
+    accounts.get(c)!.data = taskData({ reward: 40000n, bps: 250 });
+    accounts.get(d)!.data = markerOf(OTHER_OWNER);
+    accounts.get(e)!.data = markerOf(BUYER, TaskStatus.Cancelled);
+    accounts.get(f)!.data = taskData({ status: TaskStatus.Cancelled });
+    accounts.get(g)!.data = markerOf(OWNER);
+    accounts.delete(h);
+    input.chain.findSettlement = vi.fn(async () => paid);
+    const result = await read();
+    expect(result.providers.get(PROVIDER)).toMatchObject({
+      jobs: 3, paidLamports: PRICE + 40000n, feeLamports: PRICE / 25n + 1000n, paidUsdcUnits: 9000n, feeUsdcUnits: 900n,
+    });
+    expect(result.listings.get(LISTING)?.jobs).toBe(1);
+    expect(input.chain.findSettlement).not.toHaveBeenCalled();
+  });
+
+  it("pages only a short seller, renews after ten minutes and sees a payment during a pass", async () => {
+    const gate = pause(), started = pause();
+    let first = true;
+    const { accounts, paths, keeper, read, advance, record } = await market(3, async url => {
+      if (url.searchParams.has("worker")) {
+        const before = url.searchParams.get("before");
+        return Response.json({ items: before ? [sale(c, 2)] : [sale(a, 0), sale(b, 1)], total: 3, nextCursor: before ? null : "a+b/=" });
+      }
+      if (first) {
+        first = false;
+        started.resolve();
+        await gate.promise;
+        return Response.json({ items: [sale(a, 0)] });
+      }
+      return Response.json({ items: [sale(a, 0), sale(b, 1), sale(c, 2), sale(d, 3)] });
+    });
+    const pending = read();
+    await Promise.race([started.promise, pending]);
+    accounts.get(PROVIDER)!.data = agentData(OWNER, { finished: 4 });
+    keeper.invalidate();
+    gate.resolve();
+    await pending;
+    await vi.waitFor(() => expect(record().providers.get(PROVIDER)?.jobs).toBe(4));
+    expect(paths).toEqual(["/api/settlements?limit=500", `/api/settlements?worker=${PROVIDER}&limit=500`,
+      `/api/settlements?worker=${PROVIDER}&limit=500&before=a%2Bb%2F%3D`, "/api/settlements?limit=500"]);
+    advance(300000);
+    await read();
+    expect(paths).toHaveLength(4);
+    advance(300000);
+    await read();
+    expect(paths).toHaveLength(5);
+  });
+
+  it.each([400, 429, "half", "offline"] as const)("keeps the global jobs and resolves an unnamed worker with the old list on %s", async failure => {
+    const { read, paths } = await market(2, url => {
+      if (url.pathname === "/api/tasks") return Response.json({ items: [{ pda: b, providerAgent: PROVIDER, status: "settled" }], total: 1 });
+      if (!url.searchParams.has("worker")) return Response.json({ items: [sale(a, 0), sale(b, 1, null)] });
+      if (failure === "offline") throw Error("offline");
+      if (failure === "half") return Response.json({ items: [sale(a, 0)], nextCursor: "same", total: 2 });
+      return new Response(null, { status: failure });
+    });
+    expect((await read()).providers.get(PROVIDER)?.jobs).toBe(2);
+    expect(paths.at(-1)).toContain("/api/tasks?provider=");
+    expect(paths.length).toBeLessThanOrEqual(4);
+  });
+
+  it("requires proof on excess claims, replaces amounts and drops a false worker and a refund", async () => {
+    const { input, keeper, read, record } = await market(2, () => Response.json({ items:
+      [sale(a, 0), sale(b, 1), sale(c, 2), sale(d, 3)] }));
+    const wait = pause();
+    input.chain.findSettlement = async task => {
+      await wait.promise;
+      if (task === b) return { ...paid, worker: OTHER_PROVIDER };
+      if (task === c) return null;
+      if (task === d) return { ...paid, mint: USDC, priceLamports: 3_000_000n, feeLamports: 150_000n };
+      return { ...paid, listing: LISTING, priceLamports: PRICE * 2n };
+    };
+    try {
+      expect((await read()).providers.has(PROVIDER)).toBe(false);
+      expect(keeper.prove(PROVIDER)).toBe(true);
+    } finally { wait.resolve(); }
+    await vi.waitFor(() => expect(keeper.prove(PROVIDER)).toBe(false));
+    expect(record().providers.get(PROVIDER)).toMatchObject({ jobs: 2, paidLamports: PRICE * 2n, paidUsdcUnits: 3_000_000n });
+    expect(record().listings.get(LISTING)?.jobs).toBe(1);
+  });
+
+  it("stops counting unchecked claims after a contradictory payment even on the next pass", async () => {
+    const rows = Array.from({ length: 26 }, (_, i) => sale(at(100 + i), i));
+    const { input, accounts, keeper, read, record, advance } = await market(26, () => Response.json({ items: rows }));
+    for (const row of rows) accounts.set(row.pda, { data: markerOf(), owner: PROGRAM, lamports: 1n });
+    input.chain.findSettlement = async task => task === rows[2]!.pda ? null : paid;
+    expect((await read()).providers.get(PROVIDER)?.jobs).toBe(26);
+    expect(keeper.prove(PROVIDER)).toBe(true);
+    await vi.waitFor(() => expect(keeper.prove(PROVIDER)).toBe(false));
+    expect(record().providers.get(PROVIDER)?.jobs).toBe(23);
+    advance(600000);
+    expect((await read()).providers.get(PROVIDER)?.jobs).toBe(23);
+  });
+
+  it("bounds the old history work to displayed sellers during an outage", async () => {
+    const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER)], [OTHER_PROVIDER, agentData(OTHER_OWNER)],
+      [a, markerOf()], [b, markerOf()]], finished: { [PROVIDER]: [a], [OTHER_PROVIDER]: [b] } });
+    const input = source();
+    input.services.settlements = async () => { throw Error("offline"); };
+    const seen: Address[] = [];
+    input.chain.findSettlement = async task => {
+      seen.push(task);
+      return { ...paid, worker: task === a ? PROVIDER : OTHER_PROVIDER };
+    };
+    const search = catalog(input, [offer(ROW, 20), offer(OTHER_ROW, 10)]);
+    const page = await search({ limit: 1 });
+    expect(page.services[0]!.provider).toBe(OTHER_PROVIDER);
+    await vi.waitFor(() => expect(seen).toEqual([b]));
+  });
+
+  it("ranks the service, then its seller ahead of price and honors an explicit price sort", async () => {
+    const { input } = await market(1, () => Response.json({ items: [{ ...sale(a, 0), feeLamports: "500000" }] }));
+    const search = catalog(input, [offer(OTHER_ROW, 10), offer(ROW, 20)]);
+    expect((await search({})).services.map(row => row.provider)).toEqual([PROVIDER, OTHER_PROVIDER]);
+    expect((await search({ sort: "price_low" })).services.map(row => row.provider)).toEqual([OTHER_PROVIDER, PROVIDER]);
+  });
+});
+
+it("the wallet service updates an open list from memory and carries forward old proofs in order of last use", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paid-jobs-wallet-"));
+  const file = join(dir, "market-public-settlements.json");
+  const [a, b, c] = [at(29), at(30), at(31)];
+  const entries = [a, b].map(task => ({ task, paid: { worker: PROVIDER, listing: LISTING,
+    price: String(PRICE), fee: String(PRICE / 20n) } }));
+  writeFileSync(file, JSON.stringify({ version: 1, entries, checksum: createHash("sha256").update(JSON.stringify(entries)).digest("hex") }));
+  const { source } = await world({ accounts: [[PROVIDER, agentData(OWNER, { finished: 2 })], [a, markerOf()], [c, markerOf()]] });
+  const { chain } = source();
+  let rents = 0, lists = 0;
+  chain.getMinimumBalanceForRentExemption = async () => { rents++; return 1n; };
+  chain.readAccountInfo = async () => null;
+  const seen: Address[] = [], gate = pause();
+  chain.findSettlement = async task => {
+    seen.push(task);
+    await gate.promise;
+    return { worker: PROVIDER, priceLamports: PRICE, feeLamports: PRICE / 20n, listing: LISTING };
+  };
+  const services = createHostedServices({ fetchImpl: async () => Response.json({
+    items: [a, c].map((task, i) => ({ ...sale(task, i), feeLamports: String(PRICE / 20n) })),
+  }) });
+  services.listServices = async () => { lists++; return [offer(ROW, 10)]; };
+  const wallet = await AgencWallet.open({ dataDir: dir, unlockSecret: new Uint8Array(32).fill(8),
+    chain: { ...chain, transferFeeLamports: 5000n }, services, prices: { solUsd: async () => 100 } });
+  try {
+    const page = await wallet.findPage({}) as Awaited<ReturnType<typeof wallet.findPage>> & { recordCursor?: string };
+    expect(page.recordCursor).toBeTruthy();
+    expect(page.services[0]).toMatchObject({ jobsDone: 1, offeredBy: { jobsDone: 2 } });
+    expect(readFileSync(file, "utf8")).not.toContain(c);
+    const open = { limit: 8, recordCursor: page.recordCursor!, proveListing: LISTING };
+    expect(await wallet.findPage(open)).toMatchObject({ proving: true });
+    expect(seen).toEqual([c]);
+    gate.resolve();
+    await vi.waitFor(async () => expect((await wallet.findPage(open)).services[0]?.jobsDone).toBe(2));
+    expect([rents, lists]).toEqual([1, 1]);
+    expect(seen).toEqual([c]);
+    expect(JSON.parse(readFileSync(file, "utf8")).entries.map((entry: { task: string }) => entry.task)).toEqual([c, a, b]);
+  } finally {
+    gate.resolve();
+    await wallet.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("public payment evidence keeps the most recently used 16384 checks in at most six megabytes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "proof-cap-"));
+  const file = join(dir, "cache");
+  try {
+    const cache = publicSettlements(file);
+    const task = (i: number) => {
+      const bytes = Buffer.alloc(32, 1);
+      bytes.writeUInt32LE(i);
+      return getAddressDecoder().decode(bytes);
+    };
+    for (let i = 0; i <= 16384; i++) {
+      const key = task(i) + ":" + PROVIDER;
+      cache.settledFacts.set(key, { worker: PROVIDER, mint: USDC, listing: LISTING, priceLamports: PRICE, feeLamports: PRICE / 20n });
+      cache.touch(key);
+    }
+    cache.touch(task(0) + ":" + PROVIDER);
+    cache.save();
+    const text = readFileSync(file, "utf8");
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(6 * 1024 * 1024);
+    const entries = JSON.parse(text).entries;
+    expect(entries).toHaveLength(16384);
+    expect(entries[0].task).toBe(task(0));
+    expect(entries.at(-1).task).toBe(task(2));
+    expect(publicSettlements(file).settledFacts.size).toBe(16384);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

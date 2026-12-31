@@ -172,6 +172,8 @@ function selectedOrder(sort: ServiceSort | undefined, a: CatalogRow, b: CatalogR
 export interface CatalogQuery extends DiscoveryQuery {
   /** Check only the records of this snapshot. */
   recordCursor?: string;
+  /** Visible service whose seller the person opened. */
+  proveListing?: string;
   /** A fresh list that uses the same records for sorting as the open list. */
   orderCursor?: string;
 }
@@ -309,7 +311,7 @@ export class ServiceDiscovery {
     return row?.specHashHex === Buffer.from(terms.specHash).toString("hex") && row.providerAgent === terms.providerAgent ? row : undefined;
   }
 
-  async search(params: CatalogQuery): Promise<{ page: Omit<DiscoveryPage, "networkFee"> & { recordCursor?: string }; rate: number | null }> {
+  async search(params: CatalogQuery): Promise<{ page: Omit<DiscoveryPage, "networkFee"> & { recordCursor?: string; proving?: boolean }; rate: number | null }> {
     const offset = Math.max(0, Math.trunc(params.offset ?? 0));
     const limit = Math.min(MAX_FIND_LIMIT, Math.max(1, Math.trunc(params.limit ?? 8)));
     const criteria = JSON.stringify([params.query?.trim(), params.provider, params.maxPriceCents, params.minRating,
@@ -346,9 +348,16 @@ export class ServiceDiscovery {
       if (this.snapshots.size >= 16) this.snapshots.delete(this.snapshots.keys().next().value!);
       this.snapshots.set(cursor, { expires: this.source.now() + 5 * 60_000, criteria, ranking });
     }
-    if (!local) records?.prioritize(pageRows);
-    // A check of the records only reads memory. In particular it must never
-    // refresh terms or ask whether the seller is online.
+    if (!local && records) {
+      records.prioritize(pageRows);
+      // A later page may contain sellers deferred during a site outage.
+      if (params.cursor && pageRows.some(row => knownRecord(context.known, row) === null))
+        void records.read(ranking.all.filter(row => !row.recordPending), 0, context.feeBps);
+    }
+    // A snapshot read never refreshes terms, prices or availability. Only an
+    // explicit open starts a proof, without awaiting it.
+    const opened = local && params.proveListing && pageRows.find(row => row.listing === params.proveListing);
+    const proving = opened && records?.prove(opened.providerAgent);
     const slice = local ? pageRows : await this.source.fillTerms(pageRows);
     const services = slice.map((row) => {
       const view = local ? serviceView(row, context, this.source.publicNetwork) : this.rememberListing(row, context);
@@ -366,6 +375,7 @@ export class ServiceDiscovery {
       total: rows.length,
       ...(cursor && (params.cursor || offset + limit < rows.length || offset) ? { cursor } : {}),
       ...(records && cursor ? { recordCursor: cursor } : {}),
+      ...(proving && { proving: true }),
       ...(ranking.pending ? { pending: true } : {}),
       ...(ranking.recordsUnavailable ? { recordsUnavailable: true } : {}),
       ...(ranking.unchecked ? { unchecked: true } : {}),
@@ -515,7 +525,19 @@ export class ServiceDiscovery {
       distinctOffers([...listed, ...(await this.source.ownServices(listed))], (row) => row), params.state ?? "active",
       (row) => (!exact || row.listing === query) && (provider === undefined || row.providerAgent === provider)
         && (maxLamports === null || row.priceLamports <= (row.mint ? priceCeiling(params.maxPriceCents!,1)/1000n : maxLamports)));
-    const context = await this.source.context(rows, await reading);
+    const rate = await reading;
+    if (this.source.records) {
+      // If the shared payment list is down, spend the older history lookups
+      // only on sellers this page can show. A minimum needs the record first.
+      const { minPaidJobs: _jobs, minRating: _rating, ...filters } = params;
+      const preview = this.select(filters, rows, maxLamports, {
+        known: this.source.records.peek(rows), rate, feeBps: null, byProvider: new Map(),
+      }, unchecked, prior);
+      const offset = Math.max(0, Math.trunc(params.offset ?? 0));
+      const size = Math.min(MAX_FIND_LIMIT, Math.max(1, Math.trunc(params.limit ?? 8)));
+      this.source.records.prioritize(preview.rows.slice(offset, offset + size));
+    }
+    const context = await this.source.context(rows, rate);
     return this.select(params, rows, maxLamports, context, unchecked, prior);
   }
 
@@ -584,6 +606,7 @@ export class ServiceDiscovery {
     // Then by what buyers really paid and said, weighed by money: many good
     // paid jobs rank above one excellent cheap one (trust.ts).
     const recordOf = (row: CatalogRow): TrustRecord => knownRecord(sortBy, row) ?? EMPTY_RECORD;
+    const providerOf = (row: CatalogRow) => sortBy.record?.providers.get(row.providerAgent) ?? EMPTY_RECORD;
     const now = this.source.now();
     scored.sort(
       (a, b) =>
@@ -596,6 +619,9 @@ export class ServiceDiscovery {
         // A seller whose computer is there takes the job now. Of the others nobody knows when.
         Number(sellerOnline(b.row.lastReport, now)) - Number(sellerOnline(a.row.lastReport, now)) ||
         compareRecords(recordOf(a.row), recordOf(b.row)) ||
+        recordOf(b.row).jobs - recordOf(a.row).jobs ||
+        compareRecords(providerOf(a.row), providerOf(b.row)) ||
+        providerOf(b.row).jobs - providerOf(a.row).jobs ||
         (a.row.mint !== b.row.mint ? (a.row.mint ? 1 : -1) : 0) ||
         (a.row.priceLamports < b.row.priceLamports ? -1 : a.row.priceLamports > b.row.priceLamports ? 1 : 0) ||
         (a.row.listing < b.row.listing ? -1 : a.row.listing > b.row.listing ? 1 : 0),

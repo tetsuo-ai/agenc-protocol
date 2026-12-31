@@ -1,3 +1,4 @@
+import { hostedPayments } from "./settlement-index.js";
 import { USDC_MINT } from "./client/format.js";
 import type { Address } from "@solana/kit";
 import { retryDelay } from "./rpc-limit.js";
@@ -128,7 +129,7 @@ function explorerTerms(listing: Record<string, unknown>, terms: Record<string, u
 }
 
 export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, publicFetcher: UriFetcher):
-    Pick<MarketServices, "listServices" | "finishedJobs"> {
+    Pick<MarketServices, "listServices" | "finishedJobs" | "settlements"> {
   const now = options.now ?? Date.now;
   const detailsCache = options.detailsCache ?? openDetailsCache({ now });
   const detailsWaitMs = Math.max(0, options.detailsWaitMs ?? DEFAULT_DETAILS_WAIT_MS);
@@ -324,6 +325,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
   }
 
   return {
+    settlements: hostedPayments(read, now),
     async finishedJobs(provider, completed, round) {
       // A new completion on the chain supersedes even a recent hosted list.
       const prior = finished.get(provider);

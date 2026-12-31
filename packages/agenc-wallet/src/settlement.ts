@@ -63,9 +63,12 @@ export function settlementOf(instruction: SentInstruction, includeFrozen = false
 }
 
 /** The treasury belongs to the receipt, not the identity of the worker. */
-export function settlementDetailsOf(instruction: SentInstruction, includeFrozen = false, parsed = parsedMarketInstruction(instruction)) {
+export function settlementDetailsOf(instruction: SentInstruction, includeFrozen = false, parsed = parsedMarketInstruction(instruction), includeShares = false) {
   if (!parsed) return null;
   switch (parsed.instructionType) {
+    case AgencCoordinationInstruction.DistributeGhostShare:
+      if (!includeShares) return null;
+      break;
     case AgencCoordinationInstruction.AcceptTaskResult:
     case AgencCoordinationInstruction.AutoAcceptTaskResult:
     case AgencCoordinationInstruction.CompleteTask:
@@ -140,12 +143,12 @@ function successfulInstructions(value: unknown, signature: string) {
   return [...outer, ...inner];
 }
 
-function settlementDetailsIn(value: unknown, task: Address, signature: string, includeFrozen: boolean) {
+function settlementDetailsIn(value: unknown, task: Address, signature: string, includeFrozen: boolean, worker?: Address) {
   for (const raw of successfulInstructions(value, signature) ?? []) {
     const instruction = sentInstruction(raw);
     if (instruction === null) continue;
-    const settled = settlementDetailsOf(instruction, includeFrozen);
-    if (settled?.settlement.task === task) return settled;
+    const settled = settlementDetailsOf(instruction, includeFrozen, undefined, !!worker);
+    if (settled?.settlement.task === task && (!worker || settled.settlement.worker === worker)) return settled;
   }
   return null;
 }
@@ -201,9 +204,10 @@ export async function settlementFactsIn(
   signature: string,
   creator: Address,
   includeFrozen = false,
+  worker?: Address,
 ): Promise<SettlementFacts | null> {
-  const details = settlementDetailsIn(value, task, signature, includeFrozen);
-  if (!details) return null;
+  const details = settlementDetailsIn(value, task, signature, includeFrozen, worker);
+  if (!details || (worker && details.settlement.creator !== creator)) return null;
   const { settlement, treasury } = details;
   const logs = record(record(value)?.meta)?.logMessages;
   if (!Array.isArray(logs) || !logs.every((line) => typeof line === "string")) return null;
@@ -492,13 +496,28 @@ export async function readSettlementFacts(
   rpc: SettlementHistoryRpc,
   task: Address,
   creator: Address,
-  options: { listing?: boolean; limit?: number; includeFrozen?: boolean } = {},
+  options: { listing?: boolean; limit?: number; includeFrozen?: boolean; signature?: string; worker?: Address } = {},
   look?: HistoryLook,
 ): Promise<SettlementFacts | null> {
+  // A signature is a shortcut, never evidence on its own. A contest may
+  // have several payouts in the same history, even in one transaction.
+  const hinted = options.signature;
+  if (hinted && !look?.before) {
+    const tx = await readTransaction(rpc, hinted, "confirmed").catch(() => null);
+    if (tx) {
+      const paid = await settlementFactsIn(tx, task, hinted, creator, options.includeFrozen, options.worker);
+      if (paid) {
+        const listing = hiredListingFromLogs(logsOf(tx) ?? [], task, creator, paid.worker);
+        return listing ? { ...paid, listing } : paid;
+      }
+      look ??= {};
+      look.known = hinted;
+    }
+  }
   let facts: SettlementFacts | null = null;
   const whole = await lookThrough(rpc, task, options.limit ?? SETTLEMENT_HISTORY_LIMIT, async (transaction, signature, fromOldest) => {
     if (facts === null) {
-      facts = await settlementFactsIn(transaction, task, signature, creator, options.includeFrozen);
+      facts = await settlementFactsIn(transaction, task, signature, creator, options.includeFrozen, options.worker);
       // Newest first: what was read before the settlement came after it.
       return options.listing === true ? null : facts;
     }

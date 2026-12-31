@@ -800,3 +800,37 @@ describe("delivery recovery after payment", () => {
     expect(await readSettledDelivery(rpc, PAID_TASK, BUYER)).toBeNull();
   });
 });
+
+it("checks a supplied payment first and searches history for the right task and worker on a mismatch", async () => {
+  const reward = (worker: Address) => byProgram(
+    eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, worker, 1_900_000n, 100_000n)),
+  );
+  for (const bad of ["failed", "other task", "other worker", "missing", "bad logs", "another signature"]) {
+    const reads: string[] = [];
+    const wrong = paidAnswer(reward(bad === "other worker" ? at(44) : WORKER), "hint",
+      bad === "other task" ? OTHER_TASK : PAID_TASK) as {
+      meta: { err: unknown; logMessages: string[] };
+      transaction: { signatures: string[]; message: { instructions: { accounts: Address[] }[] } };
+    };
+    if (bad === "failed") wrong.meta.err = "failed";
+    if (bad === "other worker") wrong.transaction.message.instructions[0]!.accounts[5] = at(44);
+    if (bad === "bad logs") wrong.meta.logMessages = reward(at(44));
+    if (bad === "another signature") wrong.transaction.signatures = ["another"];
+    const rpc: SettlementHistoryRpc = {
+      getSignaturesForAddress: () => ({ send: async () => {
+        reads.push("history");
+        return [{ signature: "paid", err: null }, { signature: "hire", err: null }];
+      } }),
+      getTransaction: signature => ({ send: async () => {
+        reads.push(signature);
+        if (signature === "hint") return bad === "missing" ? null : wrong;
+        if (signature === "paid") return paidAnswer(reward(WORKER), signature);
+        return { ...answer([], { signature }) as object, meta: { err: null, logMessages: byProgram(
+          eventLine(SERVICE_LISTING_HIRED_EVENT_DISCRIMINATOR, hiredPayload(PAID_TASK, BUYER, WORKER))) } };
+      } }),
+    };
+    expect(await readSettlementFacts(rpc, PAID_TASK, BUYER, { signature: "hint", worker: WORKER, listing: true }))
+      .toMatchObject({ worker: WORKER, listing: LISTING, priceLamports: 2_000_000n });
+    expect(reads).toEqual(["hint", "history", "paid", "hire"]);
+  }
+});

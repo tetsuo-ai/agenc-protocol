@@ -228,7 +228,7 @@ export interface Chain {
   findSettlement?(
     task: Address,
     creator: Address,
-    options?: { listing?: boolean; includeFrozen?: boolean },
+    options?: { listing?: boolean; includeFrozen?: boolean; signature?: string; worker?: Address },
   ): Promise<SettlementFacts | null>;
 }
 
@@ -1267,7 +1267,7 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     findSettledDelivery: (task, creator, signature, look = {}) =>
       network(() => readSettledDelivery(rpc, task, creator, signature, Object.assign(look, { endedBy: () => endedBy(task) }))),
     findSettlementWorker: (task) => lookOn("worker", task, look => readSettlementWorker(rpc, task, undefined, look), true),
-    findSettlement: (task, creator, options) => lookOn(`settlement ${options?.listing} ${options?.includeFrozen}`, task,
+    findSettlement: (task, creator, options) => lookOn(`settlement ${options?.listing} ${options?.includeFrozen} ${options?.worker}`, task,
       look => readSettlementFacts(rpc, task, creator, options, look), true),
   });
   /** When a job had ended, by its own record on the chain. Null when that does not say, or cannot be read now. */

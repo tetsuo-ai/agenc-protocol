@@ -171,6 +171,8 @@ export interface MarketServices {
    * them, but only read descriptions that can match the supplied constraints.
    */
   listServices(filters?: { listing?: string; provider?: string; state?: ServiceState; maxLamports?: bigint }): Promise<CatalogRow[]>;
+  /** Payment candidates from the public history, including compacted jobs. */
+  settlements?: import("./settlement-index.js").ReadPayments;
   /**
    * The jobs a provider agent finished, by their task addresses, as the
    * marketplace's own record lists them. Only the attribution is taken from

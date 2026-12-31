@@ -49,9 +49,9 @@ export function createPublicCatalog(chain: Chain, services: MarketServices, pric
     listings: addresses => readListingsNow(chain, addresses),
     ownServices: async () => [], availability: row => readAvailability(chain, row.listing, row.listingVersion),
     context: async (rows, rate) => {
-      // Once the fee is in, the page can set its order immediately after starting the read.
+      // Give a quick batch time to set the initial order. Never wait for payment proofs.
       const fee = await feeBps().catch(() => null);
-      const known = await records.read(rows.filter(row => !row.recordPending).map(recordRow), 0);
+      const known = await records.read(rows.filter(row => !row.recordPending).map(recordRow), services.settlements ? 1200 : 0, fee);
       const byProvider = new Map<string, { listing: string; name: string }[]>();
       for (const row of rows) {
         const list = byProvider.get(row.providerAgent) ?? [];

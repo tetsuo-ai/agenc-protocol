@@ -83,6 +83,7 @@ export function isFirstPartyJob(
   firstParty: FirstParty,
 ): boolean {
   return (
+    job.buyer === providerWallet ||
     firstParty.wallets.has(job.buyer) ||
     firstParty.agents.has(job.provider) ||
     (providerWallet !== null && firstParty.wallets.has(providerWallet)) ||

@@ -256,6 +256,7 @@ import {
 import { busyServiceText, hireRefundAt } from "./hire-wait-words.js";
 import { listingIsFull } from "./listing-slot.js";
 import { addPrice, centsToLamports, incomingPrice, lamportsToCents, outgoingPrice, PRICE_CACHE_MS, PRICE_RETRY_MS, pricesOfDay, type PriceSource } from "./pricing.js";
+import { publicSettlements } from "./record-cache.js";
 import { createRecordKeeper, type RecordKeeper } from "./records.js";
 import {
   buildJobSpec,
@@ -1421,7 +1422,17 @@ export class AgencWallet {
       },
       withdrawForgotten: agentId => this.#withdrawForgotten(agentId),
     });
+    this.#records = createRecordKeeper(
+      {
+        chain: config.chain,
+        services: config.services,
+        firstParty: firstPartyAccounts(config.chain.network),
+        ...(config.chain.network === "mainnet" && publicSettlements(path.join(config.dataDir, "market-public-settlements.json"))),
+      },
+      this.#now,
+    );
     this.#discovery = new ServiceDiscovery({
+      ...(this.#chain.network === "mainnet" && { records: this.#records }),
       rate: () => this.#displayRate(), listServices: (filters) => this.#services.listServices(filters),
       fillTerms: (rows) => fillCatalogTerms(this.#chain, rows),
       availability: row => readAvailability(this.#chain, row.listing, row.listingVersion),
@@ -1430,14 +1441,6 @@ export class AgencWallet {
       ...(this.#chain.network === "mainnet" ? { listings: (addresses: Address[]) => readListingsNow(this.#chain, addresses) } : {}),
       publicNetwork: this.#chain.network === "mainnet", now: this.#now,
     });
-    this.#records = createRecordKeeper(
-      {
-        chain: config.chain,
-        services: config.services,
-        firstParty: firstPartyAccounts(config.chain.network),
-      },
-      this.#now,
-    );
     if (this.#attendance !== null) {
       this.#attendanceTimer = setInterval(() => this.#watchAttendance(), ATTENDANCE_CHECK_MS);
       this.#attendanceTimer.unref?.();
@@ -3892,12 +3895,13 @@ export class AgencWallet {
 
   /** Everything a list of services is described with, besides the services themselves. */
   async #serviceContext(rows: readonly CatalogRow[], waitMs: number, rate: number | null): Promise<ServiceContext> {
-    const [known, feeBps] = await Promise.all([
-      rows.some((row) => !row.recordPending)
-        ? this.#records.read(rows.filter((row) => !row.recordPending).map(recordRow), waitMs)
-        : { record: null, reading: false },
-      this.#marketFeeBps(),
-    ]);
+    const feeBps = await this.#marketFeeBps();
+    const eligible = rows.filter(row => !row.recordPending).map(recordRow);
+    // A prepared form or quote already has the panel's catalog. Do not start
+    // another seller pass in the wallet just to repeat that record.
+    const known = !eligible.length ? { record: null, reading: false }
+      : !waitMs && this.#chain.network === "mainnet" ? this.#records.peek(eligible)
+      : await this.#records.read(eligible, waitMs, feeBps);
     const byProvider = new Map<string, { listing: string; name: string }[]>();
     const seen = new Set<string>();
     for (const row of rows) {
@@ -3929,9 +3933,12 @@ export class AgencWallet {
     return (await this.#discovery.search(params)).page;
   }
 
+  #catalogRent?: bigint;
   async findPage(params: MethodParams<"market.find">): Promise<MethodResult<"market.find">> {
     const { page, rate } = await this.#discovery.search(params);
-    return { ...page, discovery: DISCOVERY_CAPABILITY, networkFee: await this.networkFee(rate) };
+    if (!("recordCursor" in params) || this.#catalogRent === undefined)
+      this.#catalogRent = await this.#chain.getMinimumBalanceForRentExemption(getTaskMarkerSize());
+    return { ...page, discovery: DISCOVERY_CAPABILITY, networkFee: money(this.#catalogRent + jobNetworkFees(this.#chain), rate) };
   }
 
   /**
