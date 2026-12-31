@@ -177,19 +177,29 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
     }
   }
 
+  /** Waits for these reads, but only a moment. */
+  async function settled(reads: Promise<void>[]) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([Promise.allSettled(reads), new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, detailsWaitMs);
+      timer.unref();
+    })]);
+    clearTimeout(timer);
+  }
+
   /** A listed service with whatever is known of its description, starting to read it when nothing is. */
   function describe(entry: ListedService, selected: boolean): CatalogRow {
     const { specHashHex, specUri } = entry;
     if (specHashHex === null) return describedRow(entry, NO_DETAILS, "unavailable");
     const known = detailsCache.get(specHashHex);
-    // Older disk entries contain only the display fields. Refresh the selected listing once.
-    if (known !== undefined && (!selected || !detailsCache.payload || detailsCache.payload(specHashHex)))
-      return describedRow(entry, known, "ready");
+    // Older disk entries contain only the display fields. They stay on show while the original of the selected listing is read once.
+    const shown = describedRow(entry, known ?? NO_DETAILS, known ? "ready" : "loading");
+    if (known !== undefined && (!selected || !detailsCache.payload || detailsCache.payload(specHashHex))) return shown;
     const key = `${specHashHex} ${specUri}`;
     const failed = detailsFailedAt.get(key);
     const retryMs = selected && failed?.unreachable ? SELECTED_RETRY_MS : DETAILS_RETRY_MS;
     if (failed !== undefined && now() - failed.at < Math.max(retryMs, failed.hold ?? 0)) {
-      return describedRow(entry, NO_DETAILS, "unavailable");
+      return known ? shown : describedRow(entry, NO_DETAILS, "unavailable");
     }
     if (!detailsInFlight.has(key)) {
       detailsInFlight.set(
@@ -197,7 +207,7 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         loadDetails(specHashHex, specUri).finally(() => detailsInFlight.delete(key)),
       );
     }
-    return describedRow(entry, NO_DETAILS, "loading");
+    return shown;
   }
 
   function parseRow(value: unknown, state: ServiceState): ListedService | null {
@@ -356,7 +366,11 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
       return turn;
     },
 
-    servicePayload: hash => detailsCache.payload?.(hash),
+    async servicePayload(hash) {
+      const reads = [...detailsInFlight].filter(([key]) => key.startsWith(`${hash} `)).map(([, read]) => read);
+      if (!detailsCache.payload?.(hash) && reads.length) await settled(reads);
+      return detailsCache.payload?.(hash);
+    },
     async listServices(filters) {
       const state = filters?.state ?? "active";
       let index = indexes.get(state);
@@ -380,19 +394,11 @@ export function hostedDiscovery(options: HostedServicesOptions, read: ReadJson, 
         // Most descriptions are small files that arrive at once. Wait a moment
         // for them, then hand the list back with whatever has come in: the
         // rest keep loading and are there the next time the list is read.
-        let timer: NodeJS.Timeout | undefined;
-        await Promise.race([
-          Promise.allSettled(listed.flatMap((entry) => {
-            if (filters?.listing && entry.base.listing !== filters.listing) return [];
-            const read = detailsInFlight.get(`${entry.specHashHex} ${entry.specUri}`);
-            return read ? [read] : [];
-          })),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, detailsWaitMs);
-            timer.unref();
-          }),
-        ]);
-        clearTimeout(timer);
+        await settled(listed.flatMap((entry) => {
+          if (filters?.listing && entry.base.listing !== filters.listing) return [];
+          const read = detailsInFlight.get(`${entry.specHashHex} ${entry.specUri}`);
+          return read ? [read] : [];
+        }));
         rows = listed.map(describeMatch);
       }
       return rows;

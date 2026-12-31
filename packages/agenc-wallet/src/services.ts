@@ -171,8 +171,8 @@ export interface MarketServices {
   checkWords(input: WordQuestion): Promise<WordAnswer | null>;
   /** The hosted publisher expands the plain brief before hashing it. */
   jobPayload?(input: Omit<PublishJobInput, "signer">): Record<string, unknown>;
-  /** Original public metadata only, never a reconstruction from a display row. */
-  servicePayload?(hash: string): Record<string, unknown> | undefined;
+  /** Original public metadata only, never a reconstruction from a display row. Waits a moment for a read under way. */
+  servicePayload?(hash: string): Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
   readonly exchangeRelay?: ExchangeRelay;
   /**
    * Hireable offers. For discovery, keep all listing IDs until the caller has filtered

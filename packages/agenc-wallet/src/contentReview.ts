@@ -23,7 +23,7 @@ const reasons = new Map(Object.entries({
   abuse: "attempts to get around access limits",
   malware: "harmful software or account theft",
   tools: "unsafe use of tools",
-  market_manipulation: "fake trading activity",
+  market_manipulation: "fake trades, reviews or followers",
   financial_fraud: "financial scams",
   identity_abuse: "impersonation",
   paid_chance: "betting or lotteries",
@@ -44,6 +44,7 @@ function refusal(kind: WordQuestion["kind"], reason?: NonNullable<WordAnswer["re
   const why = reasons.get(category ?? "") ?? reasons.get(rule ?? "");
   const next = seller ? "Choose another service." : large ? "Shorten it and try again." : "Change the wording and try again.";
   const said = large ? `This ${subject} is too long to check.`
+    : category === "unclear" ? `Market can't tell what this ${subject} is about.`
     : why ? `Market can't accept this ${subject} because it mentions ${why}.`
     : `Market can't accept this ${subject} as written.`;
   return new WordCheckError("NOT_ALLOWED", `${said} ${next} Nothing was spent.`);

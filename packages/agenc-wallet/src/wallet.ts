@@ -4138,9 +4138,11 @@ export class AgencWallet {
     let listingRow = form ? await form.listing : this.#discovery.currentCatalogRow(terms);
     // A direct hire can skip discovery. Bring the public terms read forward so any verified
     // description is available with the buyer's question, before the upload.
-    if (!form && (params.privateCommitment !== undefined || params.childPolicyDigest !== undefined ||
-        (this.#services.servicePayload && !this.#services.servicePayload(hashHex)))) {
-      listingRow = (await this.#services.listServices({ listing }).catch(() => [])).find(row => row.listing === listing);
+    const fresh = params.privateCommitment !== undefined || params.childPolicyDigest !== undefined;
+    if (!form && (fresh || (this.#services.servicePayload && !await this.#services.servicePayload(hashHex)))) {
+      const row = (await this.#services.listServices({ listing }).catch(() => [])).find(row => row.listing === listing);
+      // Without an answer, what is already known of these exact terms still counts.
+      listingRow = row ?? (fresh ? undefined : listingRow);
     }
     const changed = () => !!listingRow && (listingRow.mint !== terms.mint || listingRow.specHashHex !== hashHex);
     if (form && changed()) {
@@ -5988,10 +5990,13 @@ export class AgencWallet {
       title: job.title, request: job.request, acceptance: job.acceptance,
       listing: isRequest(job) ? null : job.listing as Address, ...(job.terms && { terms: job.terms }),
     });
-    const seller = !isRequest(job) && this.#services.servicePayload?.(job.listingSpecHashHex);
+    const seller = async () => {
+      const words = await this.#services.servicePayload?.(job.listingSpecHashHex);
+      if (words) await this.#checkWords({ kind: "service", spec: words }, job.listingSpecHashHex);
+    };
     const results = await Promise.allSettled([
       this.#checkWords({ kind: "job", spec }, published ? job.jobSpecHashHex : undefined),
-      seller && this.#checkWords({ kind: "service", spec: seller }, job.listingSpecHashHex),
+      isRequest(job) ? undefined : seller(),
     ]);
     // Finish both questions. A refusal still explains what to change if the other check timed out.
     const failures = results.filter(result => result.status === "rejected");

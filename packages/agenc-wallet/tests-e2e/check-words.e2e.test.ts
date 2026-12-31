@@ -192,6 +192,20 @@ it("checks a verified seller even for a clean order, and skips an unrelated payl
   expect(services.checkWords.mock.calls.map(([q]) => q.kind)).toEqual(["job"]);
 });
 
+it("goes by the seller's terms it knows when the list cannot be read again", async () => {
+  const { wallet, agent } = await record();
+  await wallet.close();
+  let offline = false;
+  const { listServices } = world.sandbox.services;
+  world.wallet = await world.reopen({ services: { ...world.sandbox.services, servicePayload: () => undefined, async listServices(filters) {
+    if (offline) throw new Error("offline");
+    return (await listServices(filters)).map(row => ({ ...row, details: "ready" as const, fulfilment: { minimumMarginCents: 1_000_000 } }));
+  } } });
+  await world.wallet.findPage({});
+  offline = true;
+  await expect(world.wallet.hire({ agentId: agent.id, listing: world.listing, request: brief.request })).rejects.toThrow("price");
+});
+
 it("shares checks across two presses, caches clean and refused answers, and forgets a missing answer", async () => {
   const { wallet, events, set } = await record();
   const post = async (request: string) => wallet.decideApproval((await wallet.quotePost({ ...brief, request })).approval!.id, true);

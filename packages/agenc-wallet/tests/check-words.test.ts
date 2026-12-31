@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { wordChecks } from "../src/contentReview.js";
-import { openDetailsCache } from "../src/listing-details.js";
+import type { Address } from "@solana/kit";
+import { listingDetails, openDetailsCache } from "../src/listing-details.js";
 import { normalizeJobSpecText } from "../src/job-spec-text.js";
 import { createHostedServices, jobSpecHash } from "../src/services.js";
 import coffee from "./fixtures/hosted-coffee-brief.json";
@@ -42,12 +43,37 @@ it("keeps the original verified seller document across restarts without making a
   const row = (await hosted.listServices())[0]!;
   expect(row.details).toBe("ready");
   expect(row.description).not.toEqual(payload.custom.listingMetadata.longDescription);
-  expect(hosted.servicePayload!(specHash)).toEqual(payload);
+  expect(await hosted.servicePayload!(specHash)).toEqual(payload);
   await detailsCache.flush();
   const next = createHostedServices({ fetchImpl, publicFetcher, detailsCache: openDetailsCache({ file }) });
-  expect(next.servicePayload!(specHash)).toEqual(payload);
-  expect(next.servicePayload!("0".repeat(64))).toBeUndefined();
+  expect(await next.servicePayload!(specHash)).toEqual(payload);
+  expect(await next.servicePayload!("0".repeat(64))).toBeUndefined();
   expect(fetchImpl).toHaveBeenCalledTimes(1);
+  expect(publicFetcher).toHaveBeenCalledTimes(1);
+});
+
+it.each(["arrives", "cannot be read"])("keeps a description from an earlier version on show until its original %s", async end => {
+  const payload = { custom: { listingMetadata: { displayName: "Writer", longDescription: "Short poems for a card." } }, tags: ["poem"] };
+  const specHash = (await jobSpecHash(payload)).hex;
+  const item = { pda: "AuvhnvakgqfJaBt5CSEnYZGsZYJt5LmCpanZDCWbf9hE", providerAgent: "3PgS4jwwpquqxVotTKkvR8wxNUZrExqtZckHehiABKAg",
+    name: "Writer", state: 0, priceLamports: "10000000", specUri: "https://agenc.ag/managed/repo-repair/listing-metadata.json", specHash };
+  const detailsCache = openDetailsCache();
+  detailsCache.set(specHash, listingDetails(payload));
+  let arrive!: (bytes: Uint8Array) => void, fail!: (error: Error) => void;
+  const file = new Promise<Uint8Array>((resolve, reject) => { arrive = resolve; fail = reject; });
+  const publicFetcher = vi.fn(() => file);
+  const hosted = createHostedServices({ fetchImpl: async () => Response.json({ total: 1, items: [item] }), publicFetcher, detailsCache });
+  await hosted.listServices();
+  expect(publicFetcher).not.toHaveBeenCalled();
+  const opened = async () => (await hosted.listServices({ listing: item.pda as Address }))[0]!;
+  const known = { details: "ready", description: "Short poems for a card." };
+  expect(await opened()).toMatchObject(known);
+  const original = hosted.servicePayload!(specHash);
+  if (end === "arrives") arrive(new TextEncoder().encode(JSON.stringify({
+    integrity: { algorithm: "sha256", canonicalization: "json-stable-v1", payloadHash: specHash }, payload })));
+  else fail(new Error("offline"));
+  expect(await original).toEqual(end === "arrives" ? payload : undefined);
+  expect(await opened()).toMatchObject(known);
   expect(publicFetcher).toHaveBeenCalledTimes(1);
 });
 
@@ -76,10 +102,19 @@ it.each([404, 405])("uses a %i fallback only before March, including cached deci
   const now = () => time;
   const check = wordChecks(createHostedServices({ fetchImpl, now }), now);
   await check(question);
-  await expect(check({ kind: "service", spec: { name: "Fake trading volume" } })).rejects.toThrow("fake trading activity");
+  await expect(check({ kind: "service", spec: { name: "Fake trading volume" } })).rejects.toThrow("it mentions fake trades, reviews or followers. Change the wording");
   time = cutoff;
   await expect(check(question)).rejects.toThrow("Nothing was spent. Try again");
   expect(fetchImpl).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  ["market_manipulation", "MEANING_MANIPULATION", "Market can't accept this request because it mentions fake trades, reviews or followers. Change the wording and try again. Nothing was spent."],
+  ["unclear", "MEANING_DOUBT", "Market can't tell what this request is about. Change the wording and try again. Nothing was spent."],
+])("says in one sentence why it holds %s", async (category, ruleId, words) => {
+  const hash = (await jobSpecHash(question.spec)).hex;
+  const fetchImpl = async () => Response.json({ ...ok(hash), verdict: "suspicious", reasons: [{ category, ruleId, excerpt: "" }] });
+  await expect(wordChecks(createHostedServices({ fetchImpl }), Date.now)(question)).rejects.toThrow(words);
 });
 
 it.each([429, 503])("waits for Retry-After on %i and stops if the next wait would exceed the total", async status => {
