@@ -1,3 +1,4 @@
+import type { CatalogRow } from "./services.js";
 import { WalletError } from "./errors.js";
 import { scanPayload } from "./marketScan.js";
 
@@ -16,4 +17,16 @@ export function reviewBeforeFunding(spec: Record<string, unknown>, listing = fal
       ? "needs review under the marketplace rules."
       : "does not meet the marketplace rules. Check the wording before trying again.";
   throw new WalletError("NOT_ALLOWED", `This ${subject} ${reason} Nothing was spent.`);
+}
+
+/** Screen the public seller copy as well as the buyer's brief. The caller
+ * resolves the row against the current listing, provider and spec digest.
+ * Never feed account, pricing or private delivery data to text rules. */
+export function reviewSellerCopy(name: string, row?: Pick<CatalogRow,
+  "name" | "summary" | "description" | "tags" | "inputs" | "outputs" | "terms" | "details">): void {
+  const copy = row?.details === "ready" ? {
+    title: row.name, summary: row.summary, description: row.description,
+    tags: row.tags, inputs: row.inputs, outputs: row.outputs, terms: row.terms,
+  } : {};
+  reviewBeforeFunding({ name, ...copy }, true);
 }

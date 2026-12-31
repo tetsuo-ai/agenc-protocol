@@ -46,3 +46,21 @@ it("rejects held briefs and offers before uploads, approval, funding or publicat
   await wallet.quoteEarn(agent.id,{name:"Advice",summary:request,price:{usdCents:100},enableEarns:true,setupId:"review"});
   expect(await costs()).toEqual(before);
 });
+
+it("stops a clean order for a prohibited service, by both title and verified description", async () => {
+  let sends = 0;
+  world = await startWorld({ transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
+    sends++; return base.sendAndConfirm(tx, guard);
+  } }) });
+  const { sandbox, wallet, balance } = world;
+  const agent = await wallet.createAgent("Reader");
+  for (const [name, summary] of [["Fake trading volume", "One short report."],
+    ["Report", "Fake trading volume"]] as const) {
+    const listing = await sandbox.addService({ name, summary, category: "writing",
+      priceLamports: 2_000_000n, replyPrefix: "Report." });
+    const before = [sends, await balance(wallet.mainAddress), await balance(agent.address)];
+    await expect(wallet.hire({ agentId: agent.id, listing, request: "One short report." }, true))
+      .rejects.toMatchObject({code:"NOT_ALLOWED",message:expect.stringContaining("Nothing was spent.")});
+    expect([sends, await balance(wallet.mainAddress), await balance(agent.address)]).toEqual(before);
+  }
+});

@@ -1,4 +1,4 @@
-import { reviewBeforeFunding } from "./contentReview.js";
+import { reviewBeforeFunding, reviewSellerCopy } from "./contentReview.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { boundPostPayees, type BoundPost } from "./bound-post.js";
 import { contactText, parseContact } from "./client/public-contact.js";
@@ -4142,6 +4142,7 @@ export class AgencWallet {
       listingRow = await this.#formListing(listing).listing;
     }
     if (changed()) throw new WalletError("PRICE_CHANGED", "The description changed. Refresh the listing.");
+    reviewSellerCopy(terms.name, listingRow?.providerAgent === terms.providerAgent ? listingRow : undefined);
     const fulfilment = listingRow?.details === "ready" ? listingRow.fulfilment : undefined;
     if (terms.mint && fulfilment?.supplier) throw new WalletError("NOT_ALLOWED", "Supplier hires require a service priced in SOL.");
     if (rate !== null) serviceEconomics({ ...fulfilment, mint:terms.mint, priceLamports: terms.priceLamports, usdPerSol: rate,
@@ -4367,6 +4368,7 @@ export class AgencWallet {
 
   async #queueJob(record: JobRecord, preferred: "main" | "agent", service: ServiceView | null, rate: number | null, panel: boolean, replaces?: string, price?: PriceLook) {
     reviewBeforeFunding(record.jobSpec);
+    if (service) reviewSellerCopy(service.name, service);
     const [protocol] = await findProtocolConfigPda();
     const funding = async (payer: "main" | "agent") => {
       const address = payer === "main" ? this.mainAddress : this.#agentRecord(record.agentId).address as Address;
@@ -5062,6 +5064,7 @@ export class AgencWallet {
     await this.#checkJobQuote(job, deposits, look);
     if (!isRequest(job)) {
       const terms = await readHireableListing(look.chain, job.listing as Address);
+      reviewSellerCopy(terms.name, this.#discovery.currentCatalogRow(terms));
       const split = job.terms.hire;
       if (!split || terms.mint !== job.mint || (split.price.mint ?? undefined) !== job.mint || terms.version.toString() !== split.listingVersion || terms.priceLamports.toString() !== split.price.lamports ||
           terms.operator !== split.operator || terms.operatorFeeBps !== split.operatorFeeBps) {
@@ -6012,6 +6015,7 @@ export class AgencWallet {
     let terms: ListingTerms;
     try {
       terms = await readHireableListing(look, listing);
+      reviewSellerCopy(terms.name, this.#discovery.currentCatalogRow(terms));
     } catch (error) {
       if (error instanceof WalletError && error.code !== "NETWORK") {
         this.#failJob(job.id, `${error.message} Nothing was spent.`);
