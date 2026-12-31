@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { address, getCompiledTransactionMessageDecoder, type Address } from "@solana/kit";
-import { ExecutorCapabilityError, ExecutorError, loadState, saveState } from "@tetsuo-ai/agenc-worker";
+import { ExecutorCapabilityError, ExecutorError, loadState, saveState, WORK_DECLINED } from "@tetsuo-ai/agenc-worker";
 import { facade, lighthouse, findAgentPda, findClaimPda, findTaskJobSpecPda, findTaskSubmissionPda, findWorkerStatsPda, getTaskJobSpecDecoder, getAgentRegistrationDecoder, getAgentRegistrationEncoder, getTaskDecoder, getTaskEncoder, getTaskMarkerEncoder, getTaskSubmissionDecoder, SubmissionStatus, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
 import type { WorkerQuote } from "../src/client/types.js";
 import { AGENT_METHODS } from "../src/client/protocol.js";
@@ -1043,7 +1043,7 @@ it("requotes an expired claim when terminal cleanup changes its simulated transf
   await assertBalances(terminal);
 });
 
-it("recovers a previously archived expired claim with Earns off, with the owner's yes above the allowance", async () => {
+it.each(["the time to deliver ran out", WORK_DECLINED])("recovers an archived expired claim with Earns off and the owner's yes after %s", async reason => {
   const { wallet, id, sandbox, task } = await setup();
   await completedRoom(id, task);
   const held = (await wallet.openWork(id)).held!;
@@ -1054,10 +1054,13 @@ it("recovers a previously archived expired claim with Earns off, with the owner'
   const marker = state.openClaim!;
   state.openClaim = null;
   state.failedJobs.push({ chosen: true, task, claimedAt: marker.claimedAt, failedAt: new Date().toISOString(),
-    cause: "expired", reason: "the time to deliver ran out", attempts: 0, claimReleased: false });
+    cause: "expired", reason, attempts: 0, claimReleased: false });
   saveState(path.join(world!.dataDir, "earn", id), state);
   world!.wallet = await world!.reopen({ earn: { executor: null } });
-  await eventually(async () => (await world!.wallet.openWork(id).catch(() => null))?.held?.canRelease);
+  if (reason === WORK_DECLINED) {
+    expect((await world!.wallet.openWork(id)).held).toMatchObject({ task, cleanup: true, canSubmit: false, canRelease: true });
+    expect(journal(id).openClaim).toBeNull();
+  } else await eventually(async () => (await world!.wallet.openWork(id).catch(() => null))?.held?.canRelease);
   await world!.wallet.setBudget(id, 0);
   const quote = await world!.wallet.quoteWork(id, task, "release");
   const claim = quote.flows.find(row => row.label === "Claim deposit returned or paid")!.from;

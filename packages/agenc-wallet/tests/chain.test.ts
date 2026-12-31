@@ -591,6 +591,21 @@ describe("reading many accounts", () => {
     expect(batches).toHaveLength(count + 1);
   });
 
+  it("keeps strict account decoding and one fresh observation per claim step", async () => {
+    const { chain, batches, keys } = counter();
+    const group = keys.slice(0, 5);
+    for (let i = 0; i < 2; i++) {
+      const rows = await chain.readClaimAccounts!(group);
+      expect(rows[0]).toMatchObject({ owner: keys[0], executable: false, lamports: 1n });
+      expect(rows[1]).toBeNull();
+    }
+    expect(batches.map(call => call.params[0])).toEqual([group, group]);
+    const bad = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.invalid", minRequestGapMs: 0,
+      transport: async () => ({ jsonrpc: "2.0", id: 1, result: { context: { slot: 1 }, value:
+        group.map(() => ({ owner: keys[0], executable: false, lamports: 1, data: ["%%%", "base64"] })) } }) as never });
+    await expect(bad.readClaimAccounts!(group)).rejects.toThrow();
+  });
+
   it("keeps nine concurrent reads within the settlement reserve as eight plus one", async () => {
     const { chain, batches, keys } = counter();
     await Promise.all(keys.slice(0, 9).map(key => chain.readRawAccount(key)));

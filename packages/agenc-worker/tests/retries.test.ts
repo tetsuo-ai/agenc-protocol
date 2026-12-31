@@ -1391,6 +1391,43 @@ describe("orders the model declines", () => {
     return { outcome, events };
   }
 
+  it("still lets the owner close an expired declined claim without taking the worker slot", async () => {
+    const { ctx, stateDir, accounts, claim, send } = await decline(TASK, 3601);
+    accounts.set(claim, claimData(1_799_996_399n, TASK, 1_799_999_999n));
+    await resumeOpenClaim(ctx, agent);
+    const { findProtocolConfigPda } = await import("@tetsuo-ai/marketplace-sdk");
+    const { heldWork, finishChosenWork } = await import("../src/chosen.js");
+    const { pendingOwnerClaim } = await import("../src/state.js");
+    accounts.set(WORKER, new Uint8Array(4096));
+    accounts.set((await findProtocolConfigPda())[0], new Uint8Array(351));
+    ctx.getBalance = async () => 10_000_000n;
+    ctx.getMinimumBalanceForRentExemption = async () => 1n;
+    ctx.simulateWork = async () => ({ fee: "5000", changes: [] });
+    expect(await heldWork(ctx, agent)).toMatchObject({ task: TASK, cleanup: true, canRelease: true, canSubmit: false });
+    expect(pendingOwnerClaim(loadState(stateDir))?.task).toBe(TASK);
+    // A saved expiry alone must never authorize release of a live claim.
+    const expired = accounts.get(claim)!;
+    accounts.set(claim, claimData(1_799_999_999n, TASK, 1_800_003_599n));
+    expect(await heldWork(ctx, agent)).toBeNull();
+    accounts.set(claim, expired);
+    expect(await resumeOpenClaim(ctx, agent)).toBeNull();
+    expect(loadState(stateDir).openClaim).toBeNull();
+    const close = (approve: () => Promise<void>) =>
+      finishChosenWork(ctx, agent, new AbortController().signal, TASK, "release", approve, () => {});
+    await expect(close(async () => { throw Error("Cancelled"); })).rejects.toThrow("Cancelled");
+    expect(loadState(stateDir).openClaim).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    send.mockImplementationOnce(async () => {
+      expect(loadState(stateDir).openClaim?.task).toBe(TASK);
+      throw Error("Offline");
+    });
+    await expect(close(async () => {})).rejects.toThrow("Offline");
+    expect(send).toHaveBeenCalledOnce();
+    await resumeOpenClaim(ctx, agent);
+    expect(loadState(stateDir).openClaim).toBeNull();
+    expect(pendingOwnerClaim(loadState(stateDir))?.task).toBe(TASK);
+  });
+
   it("records the returned order without changing a streak of two failures", async () => {
     const { state } = await decline(TASK, 60, { ...emptyState(), consecutiveFailures: 2 });
     expect(state).toMatchObject({ openClaim: null, consecutiveFailures: 2, pause: null,

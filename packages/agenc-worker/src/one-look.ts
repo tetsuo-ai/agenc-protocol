@@ -48,3 +48,19 @@ export function oneLook(ctx: WorkerContext, earlier?: Seen, only?: readonly Addr
       } }) },
   };
 }
+
+/** One step of a take. The caller keeps the original context for later
+ * funding, signing, recovery and execution. Never use a quote as this batch. */
+export async function claimLook(ctx: WorkerContext, accounts: readonly Address[]): Promise<WorkerContext> {
+  if (!ctx.readClaimAccounts || !ctx.readAccountInfo || ctx.byHand) return ctx;
+  const keys = [...new Set(accounts)];
+  const rows = await ctx.readClaimAccounts(keys);
+  if (rows.length !== keys.length || keys.some((_, i) => rows[i] === undefined))
+    throw new Error("Incomplete claim account batch.");
+  const kept = new Map(keys.map((key, i) => [key, rows[i]!]));
+  return {
+    ...ctx,
+    readAccount: key => kept.has(key) ? Promise.resolve(kept.get(key)?.data ?? null) : ctx.readAccount(key),
+    readAccountInfo: key => kept.has(key) ? Promise.resolve(kept.get(key)!) : ctx.readAccountInfo!(key),
+  };
+}

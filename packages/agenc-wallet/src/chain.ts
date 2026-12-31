@@ -186,6 +186,8 @@ export interface Chain {
   readRawAccounts(accounts: readonly Address[], minContextSlot?: number): Promise<Array<RawAccount | null>>;
   /** Owner/executable-aware reader in the shape the worker runtime expects. */
   readAccountInfo: AccountInfoReader;
+  /** A batch with the same strict decoding as individual worker reads. */
+  readClaimAccounts?(keys: readonly Address[]): Promise<Array<Awaited<ReturnType<AccountInfoReader>>>>;
   getBalance(account: Address): Promise<bigint>;
   /** Several balances in one request, in the order asked. */
   getBalances(accounts: readonly Address[]): Promise<bigint[]>;
@@ -235,7 +237,7 @@ export interface Chain {
 /** Bound read-only adapters too. Mutation continuations are always joined. */
 export function scopedChainReads(chain: Chain): Chain {
   return scopeAdapterRequests(chain, [
-    "readAccount", "readRawAccount", "readRawAccounts", "readAccountInfo", "getBalance", "getBalances",
+    "readAccount", "readRawAccount", "readRawAccounts", "readAccountInfo", "readClaimAccounts", "getBalance", "getBalances",
     "getMinimumBalanceForRentExemption", "clusterTime", "assertSigningRevision", "listingSendSettled", "listingSendOutcome",
   ]);
 }
@@ -1136,6 +1138,8 @@ export function createRpcChain(options: RpcChainOptions): Chain {
     assertSigningRevision: signingRevision,
     readAccount: (account) => network(() => readAccount(account)),
     readAccountInfo: (account) => network(() => readAccountInfo(account)),
+    // fetchInfo joins these calls before pacing, within the connection's batch cap.
+    readClaimAccounts: keys => network(() => Promise.all(keys.map(key => readAccountInfo(key)))),
     async readRawAccount(account) {
       return network(async () => {
         const value = await fetchInfo(account);

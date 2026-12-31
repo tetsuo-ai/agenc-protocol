@@ -101,8 +101,8 @@ async function rpcScan(indexed = false) {
     indexed ? { keys: async kind => kind === "pins" ? specs.slice(0, 3) : tasks.slice(0, 1) } : undefined,
     (keys, slot) => chain.readRawAccounts(keys as Address[], slot));
   const scan = new SharedScan({ reader, now: () => next.now });
-  const source = (looking: boolean) => scan.sourceFor({ ...stand({ looking }), held: () => next.frozen },
-    chain.gpa) as unknown as Parameters<typeof sweep>[0];
+  const source = (looking: boolean, pickup?: HirePickup) => scan.sourceFor({ ...stand({ looking }), held: () => next.frozen },
+    chain.gpa, pickup) as unknown as Parameters<typeof sweep>[0];
   return { calls, rows, tasks, specs, reader, source, next };
 }
 
@@ -117,6 +117,22 @@ describe("Earns on the wallet RPC", () => {
     const s = source(looking);
     for (; next.now < 24 * 60 * MIN; next.now += 5 * MIN) await sweep(s);
     expect(calls.reduce((n, method) => n + RPC_UNITS[method]!, 0)).toBeLessThanOrEqual(ceiling);
+  });
+
+  it("uses a fresh status and pin batch for the hire even during a shared sweep", async () => {
+    const { source, calls, rows, tasks, specs } = await rpcScan(true);
+    await sweep(source(false));
+    calls.length = 0;
+    rows.delete(specs[0]!);
+    const open = rows.get(tasks[0]!)!;
+    open.fill(7, TASK_DESCRIPTION_OFFSET, TASK_DESCRIPTION_OFFSET + 64);
+    const noticed = new Set<string>();
+    let rechecks = 0;
+    const pickup = { tasks: noticed, listingHashes: new Set(["07".repeat(32)]), missingPin: () => { ++rechecks; } };
+    expect((await sweep(source(false, pickup))).pinned).toEqual(specs.slice(1, 3));
+    expect(calls).toEqual(["getProgramAccounts", "getMultipleAccounts"]);
+    expect([...noticed]).toEqual([tasks[0]]);
+    expect(rechecks).toBe(1);
   });
 
   it("reads just live tasks and their pins, catches a changed pin next sweep, and rejects incomplete answers", async () => {

@@ -2,7 +2,7 @@
 // 1,500 for everybody together, and every answer says what is left.
 import { SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, SolanaError } from "@solana/kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RpcBusyError, RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
+import { RpcBusyError, RpcLimit, rpcLimitFor, withClaimPriority } from "../src/rpc-limit.js";
 import { marketplaceTransport } from "../src/rpc-transport.js";
 
 /** A clock that jumps to the next thing anybody waits for. */
@@ -308,4 +308,44 @@ describe("the pace on AgenC's connection", () => {
     await ask();
     expect(await thirty()).toBeLessThan(3_500);
   });
+});
+
+it("puts a noticed order ahead of queued reads and counts all starts in each second", async () => {
+  const time = clock();
+  const limit = new RpcLimit({ ...rpcLimitFor("marketplace.agenc.tech"), ...time });
+  const starts: number[] = [];
+  const ask = () => limit.run(async () => { starts.push(time.now()); });
+  const work = (async () => {
+    await Promise.all(Array.from({ length: 8 }, ask));
+    const other = ask();
+    await withClaimPriority(() => Promise.all(Array.from({ length: 44 }, ask)));
+    expect(starts).toHaveLength(52);
+    expect(starts.at(-1)! - starts[0]!).toBeLessThan(3_000);
+    await other;
+  })();
+  await time.until(work);
+  await work;
+  for (let i = 25; i < starts.length; ++i) expect(starts[i]! - starts[i - 25]!).toBeGreaterThanOrEqual(1000);
+});
+
+it("keeps a pressed Take job behind a refusal even with approval", async () => {
+  const time = clock();
+  const limit = new RpcLimit({ ...rpcLimitFor("marketplace.agenc.tech"), ...time });
+  await expect(limit.run(async () => { throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
+    { statusCode: 429, message: "Busy", headers: new Headers({ "retry-after": "18" }) } as never); })).rejects.toThrow();
+  const at = time.now();
+  const work = withClaimPriority(() => limit.run(async () => time.now(), { wait: "approved" }));
+  await time.until(work);
+  expect(await work - at).toBeGreaterThanOrEqual(18_000);
+});
+
+it("holds a claim for a longer Retry-After even when the ordinary pause has ended", async () => {
+  let now = 0;
+  const limit = new RpcLimit({ ...rpcLimitFor("marketplace.agenc.tech"), now: () => now, sleep: async ms => { now += ms; } });
+  await expect(limit.run(async () => { throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
+    { statusCode: 503, message: "Busy", headers: new Headers({ "retry-after": "180" }) } as never); })).rejects.toThrow();
+  now = 121_000;
+  await expect(withClaimPriority(() => limit.run(async () => now, { wait: "idle" }))).rejects.toBeInstanceOf(RpcBusyError);
+  const next = withClaimPriority(() => limit.run(async () => now, { wait: "approved" }));
+  expect(await next).toBeGreaterThanOrEqual(180_000);
 });

@@ -3223,6 +3223,9 @@ describe("settlement evidence coherence", () => {
       },
     };
 
+    // A pickup still checks for a revision but leaves payout history to the ordinary pass.
+    expect(await checkSettlements(ctx, agent, true)).toEqual([]);
+    expect(asked).toEqual([]);
     // Not final yet, or somebody else's: nothing is said.
     expect(await checkSettlements(ctx, agent)).toEqual([]);
     expect(asked).toEqual([[TASK, WORKER]]);

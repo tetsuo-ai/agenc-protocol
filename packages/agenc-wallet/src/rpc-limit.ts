@@ -6,10 +6,26 @@
 // On a person's own provider the wallet's own calls wait while somebody waits
 // for a price or a payment, and once the provider answers that person a few
 // times in a pause, the pause is over.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { isSolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR } from "@solana/kit";
 import { PublicShare } from "./public-share.js";
 import { ServerMinute } from "./server-minute.js";
+
+// Scheduling only. This confers no approval, spending authority or retry.
+// Timers left behind by a completed step lose its priority.
+const pickup = new AsyncLocalStorage<{ active: boolean }>();
+export async function withClaimPriority<T>(work: () => Promise<T>): Promise<T> {
+  const turn = { active: true };
+  try { return await pickup.run(turn, work); }
+  finally { turn.active = false; }
+}
+
+/** Execution and delivery use the ordinary queue, even inside a pickup. */
+export function endClaimPriority(): void {
+  const turn = pickup.getStore();
+  if (turn) turn.active = false;
+}
 
 export interface RpcLimitOptions {
   /** Calls a second over time. `Infinity`: no pace, only the pause after refusals. */
@@ -223,6 +239,13 @@ export class RpcLimit {
   readonly #went = [YES, ASKED, SHOWN].map(() => Number.NEGATIVE_INFINITY);
   #underWay = 0;
   #checks = Number.NEGATIVE_INFINITY;
+  // All calls on the included connection count, even an idle poll or an extra copy.
+  readonly #second: number[] = [];
+  #secondFree(now: number): number {
+    if (!(this.#minute instanceof ServerMinute)) return now;
+    while (this.#second.length && this.#second[0]! <= now - 1000) this.#second.shift();
+    return this.#second.length < 25 ? now : this.#second[0]! + 1000;
+  }
   #tolerance: number;
   readonly #extraTurns: number;
   readonly #pauseMs: number;
@@ -249,6 +272,8 @@ export class RpcLimit {
   #reserve: { remaining: number; resetAt: number; second: number } | undefined;
   /** Calls sent when the current pause began: a refusal of one of them does not lengthen it. */
   #sentBeforePause = 0;
+  // Even a concurrent refusal can name a wait longer than the ordinary pause cap.
+  #claimHeldUntil = 0;
   /** The next pause's length; back to the first after any answer. */
   #nextPauseMs: number;
   readonly counts: RpcLimitCounts = { sent: 0, refused: 0, heldBack: 0, pauses: 0 };
@@ -409,6 +434,7 @@ export class RpcLimit {
           this.#recoverAt = now + 60_000;
         }
         if (options.wait !== "idle" && !((options.wait === "approved" || waitedFor || (options.wait === "always" && options.urgent?.())) && this.paused)) this.#refused(sequence, refused.retryAfterMs);
+        if (refused.retryAfterMs !== null) this.#claimHeldUntil = Math.max(this.#claimHeldUntil, now + refused.retryAfterMs);
         this.#onRefusal?.(refused.retryAfterMs, reset);
       } else if (refused !== null && refused.status < 500) {
         // A plain no is an answer: the connection is taking calls again.
@@ -474,7 +500,8 @@ export class RpcLimit {
   /** When a call that reserves nothing finds a free turn. */
   #freeAt(now: number, method?: string): number {
     const room = this.#ready(now).length > 0 ? now + LOOK_AGAIN_MS : this.#roomAt(now, method, this.#minute instanceof PublicShare ? CALLS_FOR_OTHERS : 0);
-    return Math.max(now, this.#tat - this.#tolerance, this.#pausedUntil, room);
+    const until = pickup.getStore()?.active ? Math.max(this.#pausedUntil, this.#claimHeldUntil) : this.#pausedUntil;
+    return Math.max(this.#secondFree(now), this.#tat - this.#tolerance, until, room);
   }
 
   /** Until when the wallet's own calls let a person's step go on, on their own provider. */
@@ -498,18 +525,22 @@ export class RpcLimit {
    */
   async #standInLine({ signal, wait, remaining, urgent, method }: NonNullable<Parameters<RpcLimit["run"]>[1]>): Promise<void> {
     const minute = this.#minute, waitedFor = !minute && (wait === "approved" || wait === "asked");
-    const rank = wait === "approved" ? YES : (minute ? wait === "display" : wait !== "asked" && wait !== "always") ? SHOWN : ASKED;
+    const claim = pickup.getStore()?.active === true;
+    const rank = claim || wait === "approved" ? YES : (minute ? wait === "display" : wait !== "asked" && wait !== "always") ? SHOWN : ASKED;
     const me: Waiting = { rank, since: this.#now(), method, call: () => {} };
     const next = this.#line.findIndex(other => other.rank > rank);
     this.#line.splice(next < 0 ? this.#line.length : next, 0, me);
     try {
       for (;;) {
         signal?.throwIfAborted();
-        const now = this.#now(), left = remaining?.() ?? Infinity, paused = now < this.#pausedUntil;
-        const through = rank === YES || waitedFor || (!minute && wait === "always" && urgent?.() === true);
-        if (left <= 0 || (paused && !through && wait !== "always" && this.#pausedUntil - now > this.#maxWaitMs)) {
+        const now = this.#now(), left = remaining?.() ?? Infinity;
+        const until = claim ? Math.max(this.#pausedUntil, this.#claimHeldUntil) : this.#pausedUntil;
+        const paused = now < until;
+        const through = !claim && (rank === YES || waitedFor || (!minute && wait === "always" && urgent?.() === true));
+        const tooLong = claim ? until - now > this.#maxPauseMs : wait !== "always" && until - now > this.#maxWaitMs;
+        if (left <= 0 || (paused && !through && tooLong)) {
           this.counts.heldBack += 1;
-          throw new RpcBusyError(this.#pausedUntil);
+          throw new RpcBusyError(until);
         }
         const spare = rank === SHOWN && this.#line[0] === me ? CALLS_FOR_OTHERS : 0;
         // An approved signing look on a personal provider may start four
@@ -517,9 +548,11 @@ export class RpcLimit {
         // Leave the reduced pace after a refusal and all other bursts alone.
         const ahead = rank === YES && !paused && this.#quick === this.#adaptiveMax
           ? Math.max(this.#extraTurns, 3) : this.#extraTurns;
-        const at = this.#first(now) !== me ? Infinity : paused && !through ? this.#pausedUntil
+        const turn = this.#first(now) !== me ? Infinity : paused && !through ? until
+          : claim && minute instanceof ServerMinute && this.#rate === this.#adaptiveMax ? minute.forClaim(now)
           : waitedFor && this.#answers >= TAKES_CALLS_AGAIN ? Math.max(this.#quickTat - ahead * 1000 / this.#quick, this.#longTat - (CALLS_AHEAD - 1) * 2000 / this.#adaptiveMax)
           : Math.max((paused ? this.#departures : this.#tat) - this.#tolerance, this.#roomAt(now, method, spare));
+        const at = Math.max(turn, this.#secondFree(now));
         if (at <= now) {
           this.#went[rank] = now;
           if (paused) {
@@ -578,6 +611,7 @@ export class RpcLimit {
 
   /** Every call counts for the pace of what somebody waits for. */
   #noteQuick(now: number): void {
+    if (this.#minute instanceof ServerMinute) this.#second.push(now);
     this.#quickTat = Math.max(this.#quickTat, now) + 1000 / this.#quick;
     this.#longTat = Math.max(this.#longTat, now) + 2000 / this.#adaptiveMax;
   }
@@ -601,6 +635,14 @@ export class RpcLimit {
       }
       // Future reservations are behind the pause. Use the actual departure
       // clock here and charge the same bucket, even across the end of the pause.
+      // Fixed-gap providers keep the approved read's existing retry delay.
+      // A server-specified wait also applies to the next independent call.
+      if (pickup.getStore()?.active && now < this.#claimHeldUntil) {
+        const delay = this.#claimHeldUntil - now;
+        if (delay > this.#maxPauseMs) throw new RpcBusyError(this.#claimHeldUntil);
+        await this.#sleep(Math.min(delay, left), signal);
+        continue;
+      }
       if (wait === "approved" && now < this.#pausedUntil) {
         const gap = this.#departures - this.#tolerance - now;
         if (gap > 1) {

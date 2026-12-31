@@ -654,12 +654,13 @@ function declinedBuyers(value: unknown) {
 }
 
 /** An older worker did not record who could release an exhausted claim. */
-export function pendingOwnerClaim(state: WorkerState): FailedJob | undefined {
+export function pendingOwnerClaim(state: WorkerState, forWork = false): FailedJob | undefined {
   if (state.openClaim) return undefined;
-  // An expired decline can still have an account. Do not put it back in the work slot.
-  return state.failedJobs.find(job => job.chosen && !job.claimReleased &&
-    !(job.cause === "expired" && job.reason.startsWith(WORK_DECLINED)) &&
+  // The owner can still close an expired decline after any other decisions.
+  const pending = state.failedJobs.filter(job => job.chosen && !job.claimReleased &&
     !state.submissions.some(submission => submission.task === job.task));
+  return pending.find(job => !(job.cause === "expired" && job.reason.startsWith(WORK_DECLINED))) ??
+    (forWork ? undefined : pending[0]);
 }
 
 function failedJob(value: unknown, label: string): FailedJob {

@@ -39,6 +39,7 @@ import {
   findHireRecordPda,
   findProtocolConfigPda,
   findTaskSubmissionPda,
+  findTaskJobSpecPda,
   findWorkerStatsPda,
   getAgentRegistrationDecoder, getAgentStatsDecoder, getAgentStatsDiscriminatorBytes,
   getHireRecordDecoder,
@@ -71,7 +72,8 @@ import {
 } from "@tetsuo-ai/marketplace-sdk";
 import { admissionRounds, claimModelCounts, claimBudget, claimRoundOver, budgetForRevision, enrollClaimBudget, isReleasedClaimRound, noteRoundNotStarted, pinClaim, pinClaimModel, requireClaimExecutor, requireRoundCapacity, resumableClaimRound, spendClaimRound, unspentClaim } from "./revision-budget.js";
 import { ReviewArtifactUnavailable, readReviewEnvelope, readReviewInputs, type ReviewInputFile } from "./review-artifact.js";
-import { recordBytes, type AccountInfoReader } from "./account-reader.js";
+import { claimLook } from "./one-look.js";
+import { recordBytes, type AccountInfoReader, type AccountSnapshot } from "./account-reader.js";
 import { findOwnRegistration, RegistrationNotShown } from "./own-registration.js";
 import { isMarketplaceRecord, rewardAfterShares, SHARE_TO_RECORD, sharePayees, type PayShares } from "./pay-shares.js";
 import { needsPrivateRoom, roomForJob, waitForRoomAnswer, type RoomWork } from "./room-work.js";
@@ -293,6 +295,10 @@ export type WorkerContext = {
    * embedders may omit it and retain the historical bytes-only contract.
    */
   readAccountInfo?: AccountInfoReader;
+  /** A fresh, owner-aware batch. Only used within one stage of a claim. */
+  readClaimAccounts?: (keys: readonly Address[]) => Promise<Array<AccountSnapshot | null>>;
+  /** A listing just changed. The host can prioritize its first sweep and the matching candidates. */
+  pickup?: { tasks: Set<string>; run: <T>(work: () => Promise<T>) => Promise<T> };
   /** State directory (agent id + submission ledger live here). */
   stateDir: string;
   /** Structured event sink. */
@@ -683,16 +689,16 @@ async function assertFreshClaimFunding(
         "getMinimumBalanceForRentExemption hooks; refusing to claim without both",
     );
   }
-  const rents = token ? { claim: token.claimRent, submission: token.submissionRent }
-    : await readClaimAccountRentMinimums(ctx.getMinimumBalanceForRentExemption);
+  const [rents, recordRentLamports, funded] = await Promise.all([
+    token ? { claim: token.claimRent, submission: token.submissionRent } : readClaimAccountRentMinimums(ctx.getMinimumBalanceForRentExemption),
+    token ? token.recordRent : workerRecordShortfall(ctx, agent),
+    chosenTask && !token ? findClaimPda({ task: chosenTask, bidder: agent.agentPda }).then(([claim]) => ctx.getBalance!(claim)) : 0n,
+  ]);
   if (chosenTask && !token) {
-    const [claim] = await findClaimPda({ task: chosenTask, bidder: agent.agentPda });
-    const funded = await ctx.getBalance(claim);
     rents.claim = funded < rents.claim ? rents.claim - funded : 0n;
     if (task.constraintHash.every(b => b === 0)) rents.submission = 0n;
   }
   const depositLamports = unwrapOption(task.rewardMint) ? 0n : claimDepositFor(task);
-  const recordRentLamports = token ? token.recordRent : await workerRecordShortfall(ctx, agent);
   const feeReserve = claimFeeReserve(token?.fee);
   const required = claimFundingRequirement(rents, {
     depositLamports,
@@ -2692,6 +2698,8 @@ export function cachedJobRefusal(ctx:WorkerContext,task:Address,chosen:boolean,h
 }
 
 interface CandidateOptions {
+  /** A chosen take just read these accounts to form its candidate. */
+  opening?: WorkerContext;
   signal?: AbortSignal;
   inspect?: (facts: VerifiedCandidate) => void;
   reachedChosenTransport?: () => boolean;
@@ -2742,7 +2750,9 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
     return { status: "skipped", task, reason: verdict.reason };
   }
 
-  const decodedTask = await readTask(ctx, task);
+  const opening = options.opening ?? (ctx.readClaimAccounts && !ctx.byHand && !ctx.dryRun
+    ? await claimLook(ctx, [task, (await findHireRecordPda({ task }))[0], (await findTaskJobSpecPda({ task }))[0]]) : ctx);
+  const decodedTask = await readTask(opening, task);
   if (decodedTask === null || (chosen
     ? !isTaskStateDirectlyClaimable(decodedTask, BigInt(await clusterNowSeconds(ctx)))
     : decodedTask.status !== TaskStatus.Open)) {
@@ -2778,7 +2788,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   // task designated to another provider is not work this agent may claim.
   let hireBinding: HireClaimBinding;
   try {
-    hireBinding = await hireBindingForClaim(ctx, task, agent.agentPda);
+    hireBinding = await hireBindingForClaim(opening, task, agent.agentPda);
   } catch (error) {
     const reason = `hire binding error: ${formatDiagnosticError(error)}`;
     ctx.log({ event: "task.skipped", task, reason });
@@ -2831,7 +2841,7 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   try {
     verified = await fetchAndVerifyJobSpec({
       task,
-      readAccount: ctx.readAccount,
+      readAccount: opening.readAccount,
       ...(ctx.outsideTexts && { outsideTexts: true }),
       ...(ctx.fetchUri !== undefined ? { fetchUri: ctx.fetchUri } : {}),
       ...(ctx.resolveAgencUri !== undefined
@@ -3580,7 +3590,7 @@ export async function resumeOpenClaim(
 ): Promise<ProcessOutcome | null> {
   const state = loadState(ctx.stateDir);
   if (state.openClaim === null) {
-    const job = pendingOwnerClaim(state);
+    const job = pendingOwnerClaim(state, true);
     if (!job || ctx.dryRun) return null;
     // Move one outstanding decision into the normal held-job slot. Other
     // legacy failures retain their own decision until this slot is free.
@@ -3611,10 +3621,16 @@ export async function resumeOpenClaim(
       readSubmission(ctx, agent, task).catch(() => null)]);
     return (await settleChosenAttempt(ctx, state, marker, decodedTask, submission, confirmed)).result;
   }
+  let held = ctx;
+  if (marker.chosen && ctx.readClaimAccounts && !ctx.byHand) {
+    const [address] = await findClaimPda({ task, bidder: agent.agentPda });
+    const [delivery] = await findTaskSubmissionPda({ claim: address });
+    held = await claimLook(ctx, [task, address, delivery]);
+  }
   const [claim, taskRead, submission] = await Promise.all([
-    readClaim(ctx, agent, task),
-    readTaskAccount(ctx, task),
-    readSubmission(ctx, agent, task),
+    readClaim(held, agent, task),
+    readTaskAccount(held, task),
+    readSubmission(held, agent, task),
   ]);
   const decodedTask = taskRead.kind === "task" ? taskRead.task : null;
   if (claim !== null) ctx.goneLooks?.delete(task);
@@ -4251,6 +4267,7 @@ function replaySettlementEvents(ctx: WorkerContext): void {
 export async function checkSettlements(
   ctx: WorkerContext,
   agent: WorkerAgent,
+  recoveryOnly = false,
 ): Promise<SettlementReport[]> {
   replaySettlementEvents(ctx);
   const state = loadState(ctx.stateDir);
@@ -4296,6 +4313,9 @@ export async function checkSettlements(
     const task = record.task as Address;
     const taskRead = await readTaskAccount(ctx, task);
     const decodedTask = taskRead.kind === "task" ? taskRead.task : null;
+    // A missing delivery or requested revision can retake the slot. Keep
+    // this gate before a pickup, but leave payout history to the next pass.
+    if (recoveryOnly && decodedTask?.status !== TaskStatus.InProgress && decodedTask?.status !== TaskStatus.PendingValidation) continue;
     if (decodedTask === null) {
       if (!record.rewardValue) wouldPay.set(record, recordedReward(record));
     } else if (unwrapOption(decodedTask.rewardMint) === null) {
@@ -4955,15 +4975,17 @@ async function runUpLocked(
     safeClaudeMode: ctx.config.executorMode === "safe",
     envAllowlist: ctx.config.executorEnvAllowlist,
   });
-  const agent = await ensureRegistered(ctx);
-  await checkSettlements(ctx, agent);
+  const pickup = ctx.pickup;
+  const agent = pickup ? await pickup.run(() => ensureRegistered(ctx)) : await ensureRegistered(ctx);
+  if (pickup) await pickup.run(() => checkSettlements(ctx, agent, true));
+  else await checkSettlements(ctx, agent);
   const upkeepMemory: UpkeepMemory = new Map();
   const upkeepEveryMs = Math.max(
     0,
     ctx.config.upkeepIntervalMs ?? Math.max(1_000, 4 * ctx.config.pollIntervalMs),
   );
-  let lastUpkeepAt = monotonicMs();
-  await runUpkeep(ctx, agent, upkeepMemory);
+  let lastUpkeepAt = pickup ? -Infinity : monotonicMs();
+  if (!pickup) await runUpkeep(ctx, agent, upkeepMemory);
   await resumeOpenClaim(ctx, agent);
   let looked = false, lookAgainAt = 0;
   ctx.claimsKnown = () => looked || !ctx.byHand;
@@ -4976,7 +4998,7 @@ async function runUpLocked(
     looked = true;
     lookAgainAt = waits ? 0 : monotonicMs() + FORGOTTEN_CLAIMS_EVERY_MS;
   };
-  await findForgottenClaims().catch(unreadClaims(ctx));
+  await (pickup ? pickup.run(findForgottenClaims) : findForgottenClaims()).catch(unreadClaims(ctx));
 
   // Serialize every state-touching step through one chain: candidate
   // processing and timer-driven settlement checks never interleave. Steps
@@ -5092,13 +5114,16 @@ async function runUpLocked(
       const take = async () => {
         waiting = false;
         try {
-          // Try to clear a stuck claim first so the worker can make progress.
-          await checkSettlements(ctx, agent);
+          // Only the observed order gets this turn, never an unrelated
+          // open job. A revision or an existing claim still comes first.
+          const noticed = pickup?.tasks.delete(claimable.task);
+          if (noticed) await pickup!.run(() => checkSettlements(ctx, agent, true));
+          else await checkSettlements(ctx, agent);
           const resumed = await resumeOpenClaim(ctx, agent);
           if (resumed !== null) return;
           // A settlement read can itself start the hold.
           if (ctx.discoveryHeld?.()) { waiting = true; return; }
-          await attempt({
+          const work = () => attempt({
             task: claimable.task,
             ...(claimable.jobSpecHash && {jobSpecHash:claimable.jobSpecHash}),
             creator: claimable.creator,
@@ -5110,6 +5135,8 @@ async function runUpLocked(
                 ? null
                 : unwrapOption(claimable.account.dependsOn),
           });
+          if (noticed) await pickup!.run(work);
+          else await work();
           await checkSettlements(ctx, agent);
         } catch (error) {
           ctx.log({

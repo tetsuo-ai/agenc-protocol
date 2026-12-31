@@ -113,7 +113,7 @@ import { REQUIRED_FILE_LANDING_MARGIN_SECS, AUTO_TURN_DOWN_MIN_GAP_MS, CHANGE_RE
 import { DeliveryLooks, type DeliveryLook } from "./delivery-looks.js";
 import type { ReviewAction, ReviewAttachment, ReviewConfirmation, ReviewDraft, ReviewQuote, ReviewRecord } from "./client/reviews.js";
 import { SYSTEM_PROGRAM_ADDRESS, historyNotOffered, isNetworkTrouble, pollRead, readFor, scopedChainReads, transferInstruction, type Chain, type RawAccount } from "./chain.js";
-import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, isRefusal, RpcBusyError } from "./rpc-limit.js";
+import { DEFAULT_MAX_PAUSE_MS, DEFAULT_PAUSE_MS, isRefusal, RpcBusyError, withClaimPriority } from "./rpc-limit.js";
 import { approvedSend, askedFor, CONFIRMATION_BUDGET_MS, currentApproval, signedRpc, fullAllowance, MoreUnits, newDispatch, PreflightRefusal, retryCompute, sendDeadlines, unitRefused } from "./approved-send.js";
 
 /**
@@ -9437,7 +9437,9 @@ export class AgencWallet {
     if (((existing?.workerRegistration && existing.claimGeneration !== undefined) || record?.partiesFinal) && !freshClaim) return existing ?? null;
     const registration = await this.#earn.marketplaceAgent(agentId);
     let failed = false;
-    const parties = await readJobParties(this.#chain, task as Address, registration).catch(() => { failed = true; return null; });
+    const claim = freshClaim && registration ? (await findClaimPda({ task: task as Address, bidder: registration }))[0] : null;
+    const read = claim && registration ? await observeAccounts(this.#chain, [task as Address, claim, registration]) : undefined;
+    const parties = await readJobParties(this.#chain, task as Address, registration, read).catch(() => { failed = true; return null; });
     // A closed task or claim, or an ended job, will not change: remember that
     // it was checked so job lists stop reading the chain for it.
     const final = !failed && (ended || parties === null || !parties.workerRegistration);
@@ -12514,8 +12516,10 @@ export class AgencWallet {
     };
     const runApprovedWork = () => dispatch((ctx, agent, signal) => this.#lock(`wallet:${agentId}`, () => together(async () => {
       if (this.#workQuotes.get(id) !== entry) throw unavailable();
-      const read = await observeAccounts(this.#chain, [task, entry.claim]);
-      const problem = await this.#workQuoteProblem(entry, await this.#chain.clusterTime({ fresh: true }), read);
+      const [read, seconds] = await Promise.all([
+        observeAccounts(this.#chain, [task, entry.claim]), this.#chain.clusterTime({ fresh: true }),
+      ]);
+      const problem = await this.#workQuoteProblem(entry, seconds, read);
       if (this.#workQuotes.get(id) !== entry) throw unavailable();
       if (problem || this.#workQuoteExpired(entry)) {
         this.#withdrawWorkQuote(id, problem ?? WORK_QUOTE_EXPIRED);
@@ -12724,13 +12728,16 @@ export class AgencWallet {
     })));
     try {
       if (action !== "claim") finish = this.#claimActivity?.(agentId, action === "submit" ? "submitting" : "releasing");
-      await approvedSend(runApprovedWork, () => Math.min(entry.deadline - monotonicMs(), entry.quote.expiresAt - this.#now()));
+      await approvedSend(action === "claim" ? () => withClaimPriority(runApprovedWork) : runApprovedWork, () => Math.min(entry.deadline - monotonicMs(), entry.quote.expiresAt - this.#now()));
     } catch (error) {
       if (action === "claim" && this.#onlyTryOver(agentId, task))
         throw new WalletError("NOT_ALLOWED", `The take did not go through. At most its network fee was spent. ${ONE_TRY_OVER}`, { cause: error });
       if (takeAgain) this.#offerTakeAgain(agentId, task);
       throw error;
     } finally { try { finish?.(); } finally { checkpoint?.(); } }
+    // Leave the approval and the spending lock before scheduling execution.
+    if (action === "claim") this.#backgroundWork(this.#earn.startChosenJob(agentId, task).catch(error =>
+      this.#log(`earn ${agentId}: starting the chosen job: ${describeError(error)}`)));
     // A claim the check found landed is held as a confirmed one is: its parties are read as after any claim.
     if (landedLate && action === "claim") await this.#sellerParties(agentId, task, true).catch(() => null);
     this.#emit({ type: "overview" });
@@ -13901,7 +13908,8 @@ export class AgencWallet {
     }
     if (notice.type === "state" && this.#earn.state(agentId).state === "working") {
       const marker = loadWorkerState(this.#earn.stateDir(agentId)).openClaim;
-      if (marker) this.#backgroundWork(this.#sellerParties(agentId, marker.task, true).then(() => {}));
+      // A Take job already reads these in its approval, including a late confirmation.
+      if (marker && !(marker.chosen && currentApproval())) this.#backgroundWork(this.#sellerParties(agentId, marker.task, true).then(() => {}));
     }
     if (notice.type === "job-changed" && notice.found) {
       const entry = this.#earn.jobs(agentId).find((job) => job.task === notice.task), jobId = `earn_${agentId}_${notice.task}`;

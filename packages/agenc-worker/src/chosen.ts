@@ -17,11 +17,11 @@ import {
   type VerifiedCandidate, type WorkerAgent, type WorkerContext, type WorkSimulation,
 } from "./runtime.js";
 import { cleanupClaimInstruction, readTaskAccount } from "./upkeep.js";
-import { bytesToHex, hexToBytes, loadState, saveState, type SubmissionIntent } from "./state.js";
+import { bytesToHex, hexToBytes, loadState, pendingOwnerClaim, saveState, WORK_DECLINED, type OpenClaim, type WorkerState, type SubmissionIntent } from "./state.js";
 import { OUTSIDE_JOB } from "./job-spec.js";
 import { decodeHostedBrief } from "./hosted-brief.js";
 import { roomForJob } from "./room-work.js";
-import { oneLook, type Seen } from "./one-look.js";
+import { claimLook, oneLook, type Seen } from "./one-look.js";
 export { chosenResult, provedRoomResult, recordRoomResult, recordTakeCard, takeCard } from "./chosen-own.js";
 import { chosenResult, isOwnResult } from "./chosen-own.js";
 import { chosenReleaseWindow, correctionCutoff } from "./chosen-release.js";
@@ -40,8 +40,8 @@ function checkResultExecutor(ctx: WorkerContext, claim: Address): void {
 async function taskTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, data: Task, claimed = false) {
   const [validation] = await findTaskValidationConfigPda({ task });
   const [protocol] = await findProtocolConfigPda();
-  const [configBytes, workerBytes, protocolBytes] = await Promise.all([
-    ctx.readAccount(validation), ctx.readAccount(agent.agentPda), ctx.readAccount(protocol),
+  const [configBytes, workerBytes, protocolBytes, now] = await Promise.all([
+    ctx.readAccount(validation), ctx.readAccount(agent.agentPda), ctx.readAccount(protocol), ctx.clusterTime!(),
   ]);
   if (!workerBytes || !protocolBytes) return null;
   const config = configBytes?.length ? getTaskValidationConfigDecoder().decode(configBytes) : null;
@@ -49,7 +49,6 @@ async function taskTerms(ctx: WorkerContext, agent: WorkerAgent, task: Address, 
   const direct = data.constraintHash.every(b => b === 0);
   if (direct ? config && config.mode !== ValidationMode.Auto : !config || config.mode === ValidationMode.Auto) return null;
   const worker = getAgentRegistrationDecoder().decode(workerBytes);
-  const now = await ctx.clusterTime!();
   const periods = Math.max(0, Math.floor((now - Number(worker.lastActive)) / 2592000));
   const reputation = !claimed && worker.reputation > 1000 ? Math.max(1000, worker.reputation - periods * 50) : worker.reputation;
   const discount = reputation >= 9500 ? 15 : reputation >= 9000 ? 10 : reputation >= 8000 ? 5 : 0;
@@ -92,15 +91,20 @@ function notPickable(ctx: WorkerContext, facts: Pick<VerifiedCandidate, "task" |
 }
 
 /** What `openTerms` reads. The last check of a claim reads it again right before the signature, so its first one may take it from the quote. */
-async function termAccounts(agent: WorkerAgent, task: Address): Promise<Address[]> {
+async function termAccounts(agent: WorkerAgent, task: Address, byHand = true): Promise<Address[]> {
+  const [[validation], [protocol], [record]] = await Promise.all([
+    findTaskValidationConfigPda({ task }), findProtocolConfigPda(), findWorkerStatsPda({ worker: agent.agentPda }),
+  ]);
+  const terms = [task, agent.agentPda, validation, protocol, record];
+  // An agent reads the token ledger again after simulation to check its version.
+  if (!byHand) return terms;
   const [claim] = await findClaimPda({ task, bidder: agent.agentPda });
-  const own = await Promise.all([findTaskValidationConfigPda({ task }), findProtocolConfigPda(), facade.findTokenLedgerPda(task),
-    findTaskSubmissionPda({ claim }), findWorkerStatsPda({ worker: agent.agentPda })]);
-  return [task, agent.agentPda, claim, USDC_MINT as Address, ...own.map(([account]) => account)];
+  const [[ledger], [submission]] = await Promise.all([facade.findTokenLedgerPda(task), findTaskSubmissionPda({ claim })]);
+  return [...terms, claim, USDC_MINT as Address, ledger, submission];
 }
 
 /** What a look at one job reads besides: its text, whether it is an order, and the money for its deposit. */
-async function jobAccounts(ctx: WorkerContext, task: Address): Promise<Address[]> {
+async function jobAccounts(ctx: WorkerContext, task: Address): Promise<[Address, Address, Address]> {
   const [[spec], [hire], money] = await Promise.all([findTaskJobSpecPda({ task }), findHireRecordPda({ task }), facade.rewardAta(ctx.signer.address, USDC_MINT as Address)]);
   return [spec, hire, money];
 }
@@ -129,9 +133,10 @@ async function openTermsOrShort(ctx: WorkerContext, agent: WorkerAgent, task: Ad
   const token = details.ledgerVersion
     ? await tokenClaimCosts(ctx, task, facts.task, agent.agentPda, details.ledgerVersion, simulation) : null;
   const depositLamports = token ? 0n : BigInt(details.deposit);
-  const rents = token ? { claim: token.claimRent, submission: token.submissionRent }
-    : await readClaimAccountRentMinimums(ctx.getMinimumBalanceForRentExemption!);
-  const recordRent = token?.recordRent ?? await workerRecordShortfall(ctx, agent);
+  const [rents, recordRent] = await Promise.all([
+    token ? { claim: token.claimRent, submission: token.submissionRent } : readClaimAccountRentMinimums(ctx.getMinimumBalanceForRentExemption!),
+    token?.recordRent ?? workerRecordShortfall(ctx, agent),
+  ]);
   const submissionRent = details.direct ? 0n : rents.submission;
   const balance = await ctx.getBalance!(ctx.signer.address);
   if (typeof balance !== "bigint" || balance < 0n) throw new Error("Invalid worker balance");
@@ -442,22 +447,27 @@ export async function browseOpenWork(ctx: WorkerContext, agent: WorkerAgent, off
 export async function takeOpenWork(ctx: WorkerContext, agent: WorkerAgent, signal: AbortSignal, task: Address,
   authorize: (job: OpenWork, readCurrent: () => Promise<OpenWork | null>) => Promise<void | (() => void)>,
   reachedTransport?: () => boolean, budgetLimit?: number, quoted?: Seen) {
-  const terms = await termAccounts(agent, task), more = await jobAccounts(ctx, task), first = oneLook(ctx, quoted, terms);
+  const [terms, more] = await Promise.all([termAccounts(agent, task, !!ctx.byHand), jobAccounts(ctx, task)]);
+  const first = oneLook(ctx, quoted, terms);
   first.ahead([...terms, ...more]);
-  const read = await readTaskAccount(first.ctx, task);
+  const [spec, hire] = more;
+  const opening = await claimLook(first.ctx, [task, spec, hire]);
+  const read = await readTaskAccount(opening, task);
   if (read.kind !== "task") throw notTakeable(read.kind);
   if (!ctx.withChosenRoom) throw new Error("This job is unavailable.");
   if (ctx.claimsKnown?.() === false) throw notTakeable("unavailable");
   const take = (look = oneLook(ctx)) => ctx.withChosenRoom!(room => processCandidate({ ...look.ctx, signal: room }, agent, candidate(task, read.task), {
+    ...(look === first && opening !== first.ctx && { opening }),
     signal, ...(reachedTransport && { reachedChosenTransport: reachedTransport }), ...(budgetLimit !== undefined && { budgetLimit }),
     authorizeChosen: async (facts, budget) => {
-      const job = await openTerms(look.ctx, agent, task, facts, budget);
+      const job = await openTerms(await claimLook(look.ctx, terms), agent, task, facts, budget);
       if (!job) throw new Error("The chosen job changed.");
       // From here on nothing is taken from this look: the last check before the signature reads all of it again.
       look.end();
       return authorize(job, async () => {
-        const { ctx: now, ahead } = oneLook(ctx);
+        const { ctx: next, ahead } = oneLook(ctx);
         ahead([...terms, ...more]);
+        const now = await claimLook(next, terms);
         const current = await readTaskAccount(now, task);
         if (current.kind !== "task") return null;
         return openTerms(now, agent, task, { ...facts, task: current.task }, budget);
@@ -569,9 +579,19 @@ function releaseGuards(window: ReturnType<typeof chosenReleaseWindow> | null, st
   ];
 }
 
+// Allow only cleanup from a failed row. A preview never takes the worker slot.
+function cleanupMarker(state: WorkerState): OpenClaim | undefined {
+  const job = pendingOwnerClaim(state);
+  if (!job || job.cause !== "expired" || !job.reason.startsWith(WORK_DECLINED)) return;
+  return { task: job.task, claimedAt: job.claimedAt, chosen: true, phase: "claimed",
+    ownerDecision: true, lastFailure: job.reason, ...(job.attempts && { failures: job.attempts }),
+    ...(job.listing && { listing: job.listing }), ...(job.title && { title: job.title }) };
+}
+
 export async function heldWork(context: WorkerContext, agent: WorkerAgent, proposal = false, quoted?: Seen) {
   const { ctx } = oneLook(context, quoted);
-  const marker = loadState(ctx.stateDir).openClaim;
+  const state = loadState(ctx.stateDir);
+  const marker = state.openClaim ?? cleanupMarker(state);
   if (!marker?.chosen || !ctx.simulateWork) return null;
   const task = marker.task as Address;
   const [claimPda] = await findClaimPda({ task, bidder: agent.agentPda });
@@ -589,6 +609,7 @@ export async function heldWork(context: WorkerContext, agent: WorkerAgent, propo
   const terminal = read.task.status === TaskStatus.Completed || read.task.status === TaskStatus.Cancelled;
   // Nothing can be delivered on a job that has ended. Its claim can be closed at once, whatever time it had left.
   const cleanup = expired || terminal;
+  if (!state.openClaim && !cleanup) return null;
   if (!live && !cleanup) return null;
   if (submitted?.length) {
     const prior = getTaskSubmissionDecoder().decode(submitted);
@@ -688,7 +709,16 @@ export async function finishChosenWork(ctx: WorkerContext, agent: WorkerAgent, s
     throw new Error("The selected claim changed. Review a new quote.");
   const quote = await authorize(held, () => heldWork(ctx, agent, proposal));
   const generation = ctx.admissionGeneration?.(true);
-  const marker = loadState(ctx.stateDir).openClaim;
+  const state = loadState(ctx.stateDir);
+  if (!state.openClaim && action === "release" && held.cleanup) {
+    const cleanup = cleanupMarker(state);
+    if (cleanup?.task === task) {
+      state.openClaim = cleanup;
+      state.failedJobs = state.failedJobs.filter(row => row.task !== task);
+      saveState(ctx.stateDir, state);
+    }
+  }
+  const marker = state.openClaim;
   if (marker?.task !== task || !marker.chosen) throw new Error("The selected claim changed.");
   const assertAuthorized = () => {
     signal.throwIfAborted();

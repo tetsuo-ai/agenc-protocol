@@ -26,6 +26,7 @@
 import { address, type Base64EncodedBytes, type GetProgramAccountsApi, type Rpc } from "@solana/kit";
 import { AGENC_COORDINATION_PROGRAM_ADDRESS, findTaskJobSpecPda, resolveProgramAccountsTransport, TASK_DISCRIMINATOR, TASK_JOB_SPEC_DISCRIMINATOR, TASK_JOB_SPEC_TASK_OFFSET, TASK_STATUS_OFFSET, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
 import type { ProgramAccountsSource } from "@tetsuo-ai/marketplace-sdk";
+import { withClaimPriority } from "./rpc-limit.js";
 import { TASK_DESCRIPTION_OFFSET } from "./records.js";
 
 export type ScanFilter = { dataSize: number } | { memcmp: { offset: number; bytes: Uint8Array } };
@@ -34,6 +35,7 @@ export type ScanRow = { address: string; data: Uint8Array };
 /** A direct look for a new hire can request another one, the last ("recheck") cannot. */
 export type HirePickup = "recheck" | {
   listingHashes: ReadonlySet<string>;
+  tasks?: Set<string>;
   missingPin(): void;
 };
 
@@ -191,6 +193,7 @@ export class SharedScan {
   sourceFor(stand: ScanStand, fallback: ProgramAccountsSource, pickup?: HirePickup): ProgramAccountsSource {
     const direct = resolveProgramAccountsTransport(fallback);
     let waiting: Set<string> | undefined;
+    let directSnapshot: Record<Kind, ScanRow[]> | undefined;
     // An empty sweep tells the watcher to forget every job. An interrupted sweep keeps the last snapshot
     // and uses the watcher's existing retry backoff. Claims and settlements use the direct source.
     return {
@@ -202,9 +205,32 @@ export class SharedScan {
         // the hire. Read this watcher's first sweep directly, then resume sharing.
         if (pickup) {
           this.#onCall?.({ kind: "rows", what: kind });
-          const rows = await this.#reader.rows(filters);
+          const rows = await withClaimPriority(async () => {
+            if (kind === "open") {
+              // No cached answers. Where supported, get all four live sets
+              // from one status scan and a batch at least as new as the scan.
+              directSnapshot = undefined;
+              if (this.#compact && this.#reader.snapshot) {
+                try { directSnapshot = await this.#reader.snapshot(stand) ?? undefined; }
+                catch (error) {
+                  if (error instanceof DiscoveryPaused) throw error;
+                  checkDiscovery(stand);
+                }
+              }
+            }
+            return directSnapshot?.[kind] ?? this.#reader.rows(filters);
+          });
           checkDiscovery(stand);
-          if (kind === "open" && pickup !== "recheck") waiting = matchingHires(rows, pickup.listingHashes);
+          if (kind === "open" && pickup !== "recheck") {
+            waiting = matchingHires(rows, pickup.listingHashes);
+            for (const task of waiting) pickup.tasks?.add(task);
+            // Change only the order of this sweep. Keep even an unpinned
+            // candidate in the snapshot so the watcher remembers it.
+            if (waiting.size) {
+              const first = waiting;
+              return [...rows].sort((a, b) => Number(first.has(b.address)) - Number(first.has(a.address)));
+            }
+          }
           if (kind === "pins") {
             if (pickup !== "recheck" && waiting?.size) {
               for (const { data } of rows) {
@@ -214,6 +240,7 @@ export class SharedScan {
               if (waiting.size) pickup.missingPin();
             }
             waiting = undefined;
+            directSnapshot = undefined;
             pickup = undefined;
           }
           return rows;

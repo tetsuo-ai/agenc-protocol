@@ -1,5 +1,6 @@
 import { workerMint } from "./worker-jobs.js";
 import { taskMint, tokenLedger, USDC } from "./token.js";
+import { endClaimPriority, withClaimPriority } from "./rpc-limit.js";
 import { SharedScan, scanReaderFor, type HirePickup } from "./earn-scan.js";
 import { allowsWirePriorityFee } from "./priority-fee.js";
 import { hasDeliveryFiles } from "./work-inspection.js";
@@ -1224,6 +1225,19 @@ export class EarnHost {
     return true;
   }
 
+  /** A confirmed Take job need not wait for the next recovery tick. Use
+   * the same queue, journal and recovery checks as that tick. */
+  async startChosenJob(agentId: string, task: Address): Promise<void> {
+    const dispatch = this.activeHeldLane(agentId, false);
+    if (!dispatch) return;
+    await dispatch(async (ctx, agent, signal) => {
+      const job = loadState(ctx.stateDir).openClaim;
+      if (signal.aborted || ctx.byHand || !ctx.chosenRoomCurrent?.(true) || !job?.chosen || job.task !== task || job.phase !== "claimed" ||
+          job.ownerDecision || job.releaseRequestedAt || job.chosenAttempt || job.failures || job.revisionSubmissionCount !== undefined) return;
+      await withClaimPriority(() => resumeOpenClaim(ctx, agent));
+    });
+  }
+
   /** A worker that is starting, or looks afresh, takes the step as soon as it is there. `held`: a step for a job in hand. */
   workerLane(agentId: string, readonly = false, minPayCents = 0, held = false): WorkerDispatch {
     const waits = () => this.chosenRoomFor(agentId, held) && this.isStarting(agentId);
@@ -1890,6 +1904,7 @@ export class EarnHost {
         if (deadline !== undefined && monotonicMs() >= deadline) throw new Error("The claim expired.");
         if (claimRound) requireClaimExecutor(path.dirname(claimRound),executorIdentity(),false,executorProgram());
         if (claimRound && (executor.argv[2] === "job" || executor.argv[2] === "peer-job")) indexClaimUsage(stateDir,address,claimRound);
+        if (beforeLaunch) endClaimPriority();
         beforeLaunch?.();
         const receipt = reservedCents ? reserveServiceRun(stateDir,address,reservedCents) : null;
         if (receipt && budgetTotalCents) recordServiceBudget(stateDir,address,budgetTotalCents);
@@ -1999,18 +2014,20 @@ export class EarnHost {
       const limits = serviceMintLimits(agent);
       const tokenCap = limits.mintCaps[USDC]!;
       const choosing = agent.chooseOpenJobs?.();
-      if (agent.currentCapabilities) ctx.config.capabilities = await agent.currentCapabilities();
+      if (agent.currentCapabilities) ctx.config.capabilities = entry.pickup
+        ? await withClaimPriority(agent.currentCapabilities) : await agent.currentCapabilities();
       const pickup = pickupDue();
+      const tasks = new Set<string>();
       let watchGpa: ProgramAccountsSource | undefined;
       if (pickup) {
         delete entry.pickup;
         // The first sweep can beat the pin. Use the existing local refresh and
         // the same hold and claim gates for another direct sweep or two, even if the index lags.
         const rechecks = pickup.rechecks ?? 0, wait = HIRE_PIN_RECHECKS_MS[rechecks];
-        watchGpa = this.#scanFor(agent, wait === undefined ? "recheck" : {
-          listingHashes: pickup.listingHashes,
+        watchGpa = this.#scanFor(agent, {
+          tasks, listingHashes: pickup.listingHashes,
           missingPin: () => {
-            if (!run.signal.aborted && !entry.pickup)
+            if (wait !== undefined && !run.signal.aborted && !entry.pickup)
               entry.pickup = { ...pickup, recheckAt: Date.now() + wait, rechecks: rechecks + 1 };
           },
         });
@@ -2052,7 +2069,7 @@ export class EarnHost {
         const now: Partial<typeof limits> = scanMintLimits(limits, this.hasUnfinishedJob(agent.agentId), loadState(stateDir).submissions);
         return now.mintCaps;
       } });
-      const runCtx: WorkerContext = { ...ctx, ...(watchGpa && { watchGpa }), config };
+      const runCtx: WorkerContext = { ...ctx, ...(watchGpa && { watchGpa, pickup: { tasks, run: withClaimPriority } }), config };
       try {
         // `runUp` returns only when its signal aborts; anything else is a
         // failure worth surfacing and retrying after a pause.
@@ -2198,6 +2215,20 @@ export class EarnHost {
 
   /** How the worker reaches the chain as this agent. */
   #chainContext(agent: EarnAgent, stateDir: string): Omit<WorkerContext, "config" | "log"> {
+    const reads = {
+      readAccount: (account: Address) => this.#chain.readAccount(account),
+      readAccounts: async (accounts: readonly Address[]) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
+      readAccountInfo: this.#chain.readAccountInfo,
+      readClaimAccounts: async (keys: readonly Address[]) => {
+        if (this.#chain.readClaimAccounts) return this.#chain.readClaimAccounts(keys);
+        const rows = await this.#chain.readRawAccounts(keys);
+        return rows.map(row => {
+          if (!row) return row;
+          if (typeof row.executable !== "boolean") throw new Error("Missing claim account metadata.");
+          return { ...row, executable: row.executable };
+        });
+      },
+    };
     return {
       ...(this.#options.oneJob && { oneJob: this.#options.oneJob }),
       keptRequest: task => this.#keptRequest(agent.agentId, task),
@@ -2212,9 +2243,7 @@ export class EarnHost {
       gpa: this.#chain.gpa,
       watchGpa: this.#scanFor(agent),
       ...(this.#options.discoveryHeld && { discoveryHeld: this.#options.discoveryHeld }),
-      readAccount: (account: Address) => this.#chain.readAccount(account),
-      readAccounts: async (accounts) => (await this.#chain.readRawAccounts(accounts)).map(account => account?.data ?? null),
-      readAccountInfo: this.#chain.readAccountInfo,
+      ...reads,
       stateDir,
       deliveredCounts: this.#deliveredCounts,
       ...(this.#chain.claimDispatched && { claimDispatched: signature => this.#chain.claimDispatched!(signature) }),

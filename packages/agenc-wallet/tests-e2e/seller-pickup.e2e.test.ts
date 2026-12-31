@@ -1,8 +1,10 @@
-import { getCompiledTransactionMessageDecoder, type Address } from "@solana/kit";
+import { channel } from "node:diagnostics_channel";
+import { limitsFor } from "./standing-world.js";
+import { getCompiledTransactionMessageDecoder, type Address, type RpcTransport } from "@solana/kit";
 import { getClaimTaskWithJobSpecDiscriminatorBytes, getSetTaskJobSpecDiscriminatorBytes } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import { limitedTransport } from "../src/chain.js";
-import type { EarnOptions } from "../src/earn.js";
+import { DEFAULT_EARN_POLL_INTERVAL_MS, type EarnOptions } from "../src/earn.js";
 import { readListing } from "../src/market.js";
 import { PollPolicy } from "../src/poll-policy.js";
 import { RpcLimit, rpcLimitFor } from "../src/rpc-limit.js";
@@ -31,6 +33,7 @@ function gate() {
 }
 
 async function seller(manual: boolean, options: {
+  timedRoom?: boolean;
   staleIndex?: boolean;
   maxOpenJobs?: number;
   firstClaim?: Promise<void>;
@@ -41,10 +44,14 @@ async function seller(manual: boolean, options: {
   const polls = new PollPolicy(() => Date.now());
   const connection = refusingConnection({ rate: 1_000, burst: 10_000, now: () => Date.now() });
   let transport = connection.base;
-  const pace = (host?: string) => {
-    transport = host ? limitedTransport(connection.base, new RpcLimit({
+  const pace = (host?: string, base: RpcTransport = connection.base, queued?: WeakMap<object, number>) => {
+    const paced = host ? limitedTransport(base, new RpcLimit({
       ...rpcLimitFor(host), now: () => Date.now(), sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
     })) : connection.base;
+    transport = !queued ? paced : (config => {
+      queued.set(config.payload as object, Date.now());
+      return paced(config);
+    }) as RpcTransport;
   };
   const claims: number[] = [];
   const sweeps: number[] = [];
@@ -56,8 +63,10 @@ async function seller(manual: boolean, options: {
     services: base => ({ ...base, resolveAgencUri: async uri => options.badSpec?.()
       ? Buffer.from("{}") : base.resolveAgencUri!(uri) }),
     earn: {
-      executor: { argv: [process.execPath, "-e", "process.stdout.write('Bring a book.')", "{prompt}"],
-        mode: "sandboxed", jobRoom: true, isolatedJobRoom: true, timeoutMs: 30_000, envAllowlist: [] },
+      executor: { argv: [process.execPath, "-e", "process.stdout.write('Bring a book.')",
+        ...(options.timedRoom ? ["{jobDeadline}", "{requestSource}"] : []), "{prompt}"],
+        mode: "sandboxed", jobRoom: true, isolatedJobRoom: true, timeoutMs: options.timedRoom ? 900_000 : 30_000,
+        ...(options.timedRoom && { reserveRevisionBudget: true }), envAllowlist: [] },
       chosenRoomEnabled: () => true,
       ...(options.checkExecutionReady && { checkExecutionReady: options.checkExecutionReady }),
       sharedProbe: () => options.staleIndex ? { keys: async () => [] } : undefined,
@@ -96,7 +105,7 @@ async function seller(manual: boolean, options: {
   expect(earn).toMatchObject({ chooseOpenJobs: manual, offer: { status: "live" } });
   wallet.setPolls({ visible: false, looking: false });
   stop = wallet.startListingHeartbeats();
-  return { wallet, sandbox, listing: earn.offer!.listing as Address, other: world.listing, claims, sweeps, pinReads, polls, connection, pace };
+  return { wallet, sandbox, id: agent.id, listing: earn.offer!.listing as Address, other: world.listing, claims, sweeps, pinReads, polls, connection, pace };
 }
 
 async function buyerFor(wallet: World["wallet"]) {
@@ -451,3 +460,110 @@ it("counts a hidden idle hour with one live service and no hires", async () => {
   expect(methods.readRawAccount).toBe(120);
   expect(connection.calls.length - 120).toBeLessThanOrEqual(170);
 }, 30_000);
+
+// A published order halfway between two looks. Only the seller uses the timed
+// connection. Stop at the launch of the room command, before any model work.
+it.each(["Hire", "Take job"])("prints the path to the room for %s", async kind => {
+  const traces: string[] = [];
+  let start = 0, room = 0, previous = 0;
+  const queued = new WeakMap<object, number>();
+  const rpc = refusingConnection({ rate: 25, burst: 25, now: () => Date.now() });
+  const note = (what: string) => {
+    const elapsed = Date.now() - start;
+    traces.push(`${elapsed}ms (+${elapsed - previous}) #${rpc.calls.length} ${what}`);
+    previous = elapsed;
+  };
+  let ordered = 0;
+  const s = await seller(true, { timedRoom: true, beforePin: async () => { ordered = Date.now(); }, checkExecutionReady: async ({ admission }) => {
+    if (!start) return;
+    note(admission?.ledger ? "held room check" : admission ? "admission" : "availability");
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    note("check complete");
+  } });
+  const hire = await buyerFor(s.wallet);
+  if (kind === "Take job") await s.wallet.setLimits(s.id, await limitsFor(world!, { work: null }));
+  const interval = s.polls.promptTickMs();
+  await advance(interval / 2);
+  const { job } = await hire(s.listing);
+  const quote = kind === "Take job" ? await s.wallet.quoteWork(s.id, job.task!, "claim") : null;
+  start = quote ? Date.now() : ordered;
+  expect(start).toBeGreaterThan(0);
+  note(quote ? "pressed" : "hire on chain, pin published");
+  s.pace("marketplace.agenc.tech", (async config => {
+    const method = (config.payload as { method: string }).method;
+    const reply = rpc.base(config);
+    const waited = Date.now() - queued.get(config.payload as object)!;
+    note(`${method} (queued ${waited}ms)`);
+    const [result] = await Promise.all([reply, new Promise(resolve => setTimeout(resolve, 200))]);
+    if (method === "getSignatureStatuses") note("confirmed");
+    return result;
+  }) as RpcTransport, queued);
+  const spawned = () => { if (!room) { room = Date.now(); note("room command"); } };
+  const children = channel("child_process");
+  children.subscribe(spawned);
+  let failed: unknown;
+  const decision = quote && s.wallet.decideWork(quote.id, true).catch(error => { failed = error; });
+  try {
+    for (let i = 0; i < 2 * DEFAULT_EARN_POLL_INTERVAL_MS && !room && !failed; i += 20) {
+      await vi.advanceTimersByTimeAsync(20);
+      if (i % 200 === 180) await new Promise<void>(resolve => nativeTimeout(resolve, 12));
+    }
+    console.log(kind, "poll", interval, "worker", DEFAULT_EARN_POLL_INTERVAL_MS, "RPC 200ms, readiness 2000ms\n", traces.join("\n"));
+    if (failed) throw failed;
+    expect(room).toBeGreaterThan(start);
+    expect(room - start).toBeLessThan(quote ? 18_000 : 25_000);
+    expect(rpc.calls.length).toBeLessThan(quote ? 54 : 27);
+    expect(s.claims).toHaveLength(1);
+    expect(rpc.calls.some(c => c.refused)).toBe(false);
+  } finally {
+    children.unsubscribe(spawned);
+    s.pace();
+    start = 0;
+    await advance(3000);
+    await decision;
+  }
+});
+
+it("still vetoes the deposit when the room closes during the faster pickup", async () => {
+  let vetoes = 0;
+  const s = await seller(true, { checkExecutionReady: async ({ admission }) => {
+    if (admission?.deadlineMs) return () => { ++vetoes; throw new Error("Room closed"); };
+  } });
+  const hire = await buyerFor(s.wallet);
+  const { job } = await hire(s.listing);
+  const batch = vi.spyOn(s.sandbox.chain, "readRawAccounts");
+  await advance(s.polls.promptTickMs(), () => vetoes > 0);
+  expect(s.claims).toEqual([]);
+  expect(batch.mock.calls.some(([keys]) => keys.includes(job.task as Address) && keys.length >= 3)).toBe(true);
+});
+
+it("leaves a noticed hire for the owner when automatic work is off", async () => {
+  const s = await seller(true);
+  await s.wallet.setLimits(s.id, await limitsFor(world!, { work: null }));
+  const hire = await buyerFor(s.wallet);
+  const { job } = await hire(s.listing);
+  const batch = vi.spyOn(s.sandbox.chain, "readRawAccounts");
+  await advance(s.polls.promptTickMs());
+  await advance(DEFAULT_EARN_POLL_INTERVAL_MS);
+  await s.wallet.tick();
+  const quote = await s.wallet.quoteWork(s.id, job.task!, "claim");
+  await expect(s.wallet.applyWork(s.id, quote.id)).rejects.toMatchObject({ code: "APPROVAL_REQUIRED" });
+  expect(s.claims).toEqual([]);
+  await s.wallet.decideWork(quote.id, true);
+  expect(s.claims).toHaveLength(1);
+  expect(batch.mock.calls.some(([keys]) => keys.includes(job.task as Address) && keys.length >= 5)).toBe(true);
+});
+
+it("takes an order once on two presses and a worker tick", async () => {
+  const s = await seller(true);
+  await s.wallet.setLimits(s.id, await limitsFor(world!, { work: null }));
+  const hire = await buyerFor(s.wallet);
+  const { job } = await hire(s.listing);
+  const quote = await s.wallet.quoteWork(s.id, job.task!, "claim");
+  const batch = vi.spyOn(s.sandbox.chain, "readRawAccounts");
+  const results = await Promise.allSettled([s.wallet.decideWork(quote.id, true), s.wallet.decideWork(quote.id, true)]);
+  expect(results.map(r => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+  await advance(DEFAULT_EARN_POLL_INTERVAL_MS);
+  expect(s.claims).toHaveLength(1);
+  expect(batch.mock.calls.some(([keys]) => keys.includes(job.task as Address) && keys.length >= 5)).toBe(true);
+});

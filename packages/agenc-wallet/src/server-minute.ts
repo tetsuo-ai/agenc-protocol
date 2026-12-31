@@ -34,6 +34,14 @@ export class ServerMinute {
     this.#free -= 1;
   }
 
+  // A claim need not save a steady stream of turns for housekeeping.
+  // Keep the reserve and room for the largest method (5 units, about 3 calls).
+  // A low reported balance still paces the claim.
+  forClaim(now: number): number {
+    this.#forget(now);
+    return this.#free >= 3 ? now : this.next(now);
+  }
+
   /** When the next call may leave. `spare`: so many quick calls stay for others who wait. */
   next(now: number, spare = 0): number {
     this.#forget(now);
