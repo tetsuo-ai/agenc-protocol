@@ -3827,8 +3827,12 @@ export async function resumeOpenClaim(
     marker.revisionSubmissionCount === undefined && !submission;
   if (heldDecline && !claim && decodedTask &&
       decodedTask.status !== TaskStatus.Completed && decodedTask.status !== TaskStatus.Cancelled) {
-    // Confirm absence on the same poll. A single stale read can predate our claim.
-    if (await readClaim(ctx, agent, task)) return { status: "held", task };
+    // One stale poll can predate the claim, including a second read on the same node.
+    if (!jobIsOver(ctx, task, taskRead)) return { status: "held", task };
+    if (await readClaim(ctx, agent, task)) {
+      ctx.goneLooks?.delete(task);
+      return { status: "held", task };
+    }
     giveUpJob(ctx, state, marker, { cause: "expired", reason: WORK_DECLINED, claimReleased: true,
       rewardAmount: decodedTask.rewardAmount.toString() });
     return null;
@@ -4062,7 +4066,12 @@ export async function resumeOpenClaim(
       if (!(error instanceof OutsideJobText)) throw error;
       // Earlier versions archived the verified instructions and checks, not the transport envelope.
       const kept = readJobEvidence(ctx.stateDir, marker) ?? ctx.keptRequest?.(task);
-      if (!kept?.request) return { status: "held", task };
+      if (!kept?.request) {
+        // Give the owner time to open the request without losing an automatic claim's free release.
+        if (!ctx.dryRun && !revisionRound &&
+            await releaseBeforeGraceEnds(ctx, agent, task, decodedTask, "the buyer's request was not opened")) return null;
+        return { status: "held", task };
+      }
       const brief = { title: marker.title, instructions: kept.request, acceptance: kept.acceptance,
         ...(kept.terms && { deliverable: briefDeliverable(kept.terms) }) };
       verified = { jobSpecUri: error.uri, jobSpecHash: error.hash, content: Buffer.from(JSON.stringify(brief)) };

@@ -1366,13 +1366,16 @@ describe("orders the model declines", () => {
   const second = address("9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin");
   const next = getAddressDecoder().decode(new Uint8Array(32).fill(91));
 
-  async function decline(task: Address = TASK, age = 60, prior = emptyState()) {
+  async function decline(task: Address = TASK, age = 60, prior = emptyState(), offline = false) {
     const held = await heldJob({}, task);
     const { ctx, stateDir, accounts } = held;
     saveState(stateDir, { ...prior, openClaim: loadState(stateDir).openClaim });
     const [claim] = await findClaimPda({ task, bidder: WORKER });
     accounts.set(claim, claimData(BigInt(1_800_000_000 - age), task));
-    const send = vi.fn(async () => ({ signature: "release-sig" }));
+    const send = vi.fn(async () => {
+      if (offline) throw new Error("Offline");
+      return { signature: "release-sig" };
+    });
     ctx.client = { send } as unknown as MarketplaceClient;
     ctx.config.executor = [process.execPath, "-e", `console.log("I can't help with that.")`, "{prompt}"];
     expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "execution-failed", reason: expect.stringContaining("declined") });
@@ -1423,12 +1426,28 @@ describe("orders the model declines", () => {
     expect((await offer(later.stateDir)).outcome).toMatchObject({ status: "dry-run" });
   });
 
+  it("keeps a declined order when the poll after a failed release predates the claim", async () => {
+    const { ctx, accounts, claim, stateDir, state, send } = await decline(TASK, 60, emptyState(), true);
+    expect(send).toHaveBeenCalledOnce();
+    expect(state.openClaim?.ownerDecision).toBe(true);
+    const liveClaim = accounts.get(claim)!, liveTask = accounts.get(TASK)!;
+    accounts.delete(claim);
+    accounts.set(TASK, taskData(TaskStatus.Open));
+    await resumeOpenClaim(ctx, agent);
+    accounts.set(claim, liveClaim);
+    accounts.set(TASK, liveTask);
+    await resumeOpenClaim(ctx, agent);
+    expect(loadState(stateDir).openClaim).toMatchObject({ task: TASK, ownerDecision: true });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it.each(["expired", "reopened", "cancelled", "closed", "taken by another worker"])(
     "frees the worker after a held decline when the claim is %s", async end => {
       const { ctx, accounts, claim, stateDir, send, state } = await decline(TASK, 3601);
       expect(state.openClaim).toMatchObject({ ownerDecision: true, ranWork: true });
       expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
       if (end === "taken by another worker") {
+        ctx.goneLooks = new Map([[TASK, -60_001]]);
         // One missing account read is not proof. The claim is still there on a second read.
         const read = ctx.readAccount;
         let missed = false;
@@ -1448,6 +1467,10 @@ describe("orders the model declines", () => {
       if (end === "closed") accounts.set(TASK, new Uint8Array(getTaskMarkerEncoder().encode({
         creator: CREATOR, status: TaskStatus.Completed, flags: 3, closedAt: 1_800_000_000n, reserved: new Uint8Array(6),
       })));
+      if (end === "reopened" || end === "taken by another worker") {
+        expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
+        ctx.goneLooks!.set(TASK, ctx.goneLooks!.get(TASK)! - 60_001);
+      }
       expect(await resumeOpenClaim(ctx, agent)).toBeNull();
       expect(await resumeOpenClaim(ctx, agent)).toBeNull();
       expect(loadState(stateDir).openClaim).toBeNull();
@@ -1715,6 +1738,22 @@ describe("a round that is over", () => {
       expect(loadState(stateDir)).toMatchObject({ failedJobs: [], openClaim: { failures: 1, retryAt: expect.any(String) } });
     }
   });
+});
+
+it.each(["http", "https"])("protects the deposit on an older automatic claim with no saved %s brief", async scheme => {
+  const { ctx, stateDir, accounts } = await heldJob({ uri: scheme + "://buyer.test/text" });
+  const [claim] = await findClaimPda({ task: TASK, bidder: WORKER });
+  const send = vi.fn(async () => ({ signature: "release-sig" }));
+  ctx.client = { send } as unknown as MarketplaceClient;
+  ctx.fetchUri = vi.fn(ctx.fetchUri!);
+  accounts.set(claim, claimData(1_800_000_000n - 60n));
+  expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
+  expect(send).not.toHaveBeenCalled();
+  ctx.clusterTime = async () => 1_800_000_000 + 54 * 60;
+  await resumeOpenClaim(ctx, agent);
+  expect(ctx.fetchUri).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledOnce();
+  expect(loadState(stateDir)).toMatchObject({ openClaim: null, failedJobs: [{ claimReleased: true }] });
 });
 
 it("keeps a claim from an earlier version until its owner opens the buyer's text, then finishes locally", async () => {
