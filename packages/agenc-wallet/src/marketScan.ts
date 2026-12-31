@@ -2,7 +2,7 @@
 import { screenService, reviewText } from "./serviceRules.js";
 import { scanListing } from "./listingScanner.js";
 /**
- * Deterministic marketplace moderation (task-safety-policy-v4).
+ * Deterministic marketplace moderation (task-safety-policy-v5).
  * Scan requests for abusive actions. Workers run ordinary development tasks
  * in sealed VMs without network access or secrets.
  */
@@ -402,7 +402,7 @@ export function scanPayload(payload: Record<string, unknown>, listing = false): 
     if (rule.severity === "reject") hasReject = true;
     else if (rule.severity === "warning") hasWarning = true;
   }
-  const commercial = screenService(original.map(({ value }) => value));
+  const commercial = screenService(original.map(({ value }) => value), payload);
   categoryMask |= commercial.mask;
   hasReject ||= commercial.action === "block";
   hasWarning ||= commercial.action === "review";

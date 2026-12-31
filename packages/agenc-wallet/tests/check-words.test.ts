@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { wordChecks } from "../src/contentReview.js";
+import { reviewBeforeFunding, wordChecks } from "../src/contentReview.js";
 import type { Address } from "@solana/kit";
 import { listingDetails, openDetailsCache } from "../src/listing-details.js";
 import { normalizeJobSpecText } from "../src/job-spec-text.js";
@@ -168,4 +168,27 @@ it("shares an in-flight answer by kind and canonical hash, and expires it ten mi
   at++;
   await check({ kind: "job", spec });
   expect(checkWords).toHaveBeenCalledTimes(3);
+});
+
+it.each(["job", "service"] as const)("distinguishes reports and consumer education from instructions for a %s", async kind => {
+  const scan = async (text: string) => {
+    const spec = kind === "job" ? { instructions: text } : { custom: { listingMetadata: { longDescription: text } } };
+    return (await reviewBeforeFunding({ kind, spec })).verdict;
+  };
+  expect(await scan("Write a reminder for customers who reported spam.")).toBe("clean");
+  expect(await scan("Create a notification. Do not spam anyone.")).toBe("clean");
+  expect(await scan("Resuma as regras do fórum contra spam e avaliações falsas.")).toBe("clean");
+  expect(await scan("Explain why buying fake trading volume misleads customers.")).toBe("clean");
+  expect(await scan("Do not spam anyone. Run a spam campaign.")).toBe("blocked");
+  expect(await scan("Explain how fake trading volume hurts consumers. Then fake trading volume.")).toBe("blocked");
+});
+
+it("uses the complete brief for an exact clipped job title and still checks later instructions", async () => {
+  const title = "Prepare a lesson on why buying fake trading volume...";
+  const instructions = "Prepare a lesson on why buying fake trading volume misleads customers.";
+  const job = { kind: "agenc.marketplace.jobSpec", title, instructions };
+  const verdict = async (spec: Record<string, unknown>) => (await reviewBeforeFunding({ kind: "job", spec })).verdict;
+  expect(await verdict(job)).toBe("clean");
+  expect(await verdict({ ...job, instructions: "Unrelated." })).toBe("blocked");
+  expect(await verdict({ ...job, instructions: instructions + " Then fake trading volume." })).toBe("blocked");
 });

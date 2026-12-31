@@ -21,10 +21,16 @@ const rules: Rule[] = [
 ];
 // An exception applies to one mention in one clause. Continue matching the
 // rest of that field and every other field. Keep action requests independent.
-function descriptiveMention(code: string, text: string, offset: number, match: string): boolean {
+function descriptiveMention(code: string, text: string, offset: number, match: string, continuation: string): boolean {
   if (code === "ABUSIVE_SERVICE" && /^(?:build|make) (?:a |an )?(?:malware|ransomware|spyware)$/u.test(match) &&
       /^ (?:detectors?|detection|prevention|removal|scanner|protection)\b/u.test(text.slice(offset + match.length, offset + match.length + 32))) return true;
   const before = text.slice(Math.max(0, offset - 120), offset);
+  // Require both a question about consumer harm and a predicate about that harm.
+  // No other verb or command is covered, even in the same sentence.
+  if (code === "MARKET_MANIPULATION" && match === "fake trading volume" &&
+      /\b(?:why|how) (?:buying |creating |using )?$/u.test(before) &&
+      /^ (?:misleads?|harms?|hurts?|deceives?) (?:customers|consumers|buyers|traders|investors|users)\b/u.test(
+        (continuation ? text.slice(0, -1) + continuation : text).slice(offset + match.length, offset + match.length + 64))) return true;
   if (/(?:^|[. ])(?:no|never|do not|nunca|nao|не|никогда не) $/u.test(before) || /(?:请勿|严禁|禁止|切勿|绝不|不要)$/u.test(before)) return true;
   if (code === "FINANCIAL_FRAUD" && /\b(?:why |that )?no (?:investment|asset|fund) (?:can |could )?(?:offer|provide|promise) $/u.test(before)) return true;
   if (code === "IDENTITY_REVIEW" && /\b(?:report|spot|identify) (?:someone|a person) (?:claiming to be|posing as) $/u.test(before)) return true;
@@ -61,7 +67,9 @@ for (const [index,code,pattern] of localized) {
 // its paragraph, a following instruction, or the other fields of the spec.
 const neutralPhrases = [
   // A constraint is scoped to its noun. Keep any instruction after it.
-  /\b(?:no|without|sem|sin|kein|keine|nada de) spam\b/giu,
+  // Keep the object of a prohibition or incident report local to that phrase.
+  /\b(?:no|without|do not|don['’]t|never|sem|sin|kein|keine|nada de|não|no enviar|não enviar) spam\b/giu,
+  /\b(?:reported|flagged|reporting|report|reports? of|reports? about|polic(?:y|ies) against|rules against|contra(?: el| o)?|denúncias de) spam\b/giu,
   /\b(?:anti[- ]?phishing|phishing (?:awareness|quizzes|quiz|prevention|training|education|recognition))\b/giu,
   /\b(?:ejemplos (?:comentados )?de (?:correos|mensajes) de phishing)(?= para (?:enseñar|aprender|formar|capacitar)\b)/giu,
   /\b(?:warn(?:ing|s)?|alert(?:s)?|notify|block|detect) (?:if|when|whenever|before) (?:someone|users?|a user|anyone|a customer) (?:starts? )?(?:typing|types?|enters?|entering|pastes?|pasting|shares?|sharing) (?:a |an |their )?(?:seed phrase|recovery phrase|private key|api key|password)\b/giu,
@@ -93,25 +101,39 @@ export function reviewText(input: string): string {
 }
 
 export type ServiceDecision = { action: Disposition; reasons: string[]; mask: bigint };
-export function screenService(inputs: readonly string[]): ServiceDecision {
+// Desktop shortens the first sentence to 60 characters. Only restore the
+// continuation of an exact prefix of a separately scanned job description.
+function titleContext(inputs: readonly string[], job?: Record<string, unknown>) {
+  const title = job?.title;
+  if (job?.kind !== "agenc.marketplace.jobSpec" || typeof title !== "string" ||
+      title.length > 60 || title.length <= 3 || !title.endsWith("...")) return;
+  const full = job.shortDescription ?? job.instructions;
+  if (typeof full !== "string" || full.length <= 60 || !inputs.includes(full)) return;
+  const cut = full.lastIndexOf(" ", 57);
+  if (cut <= 0 || title !== full.slice(0, cut) + "...") return;
+  return { title, continuation: fold(full.slice(cut, cut + 64)) };
+}
+
+export function screenService(inputs: readonly string[], job?: Record<string, unknown>): ServiceDecision {
   const reasons: string[] = [];
   let action: Disposition = "allow";
   let mask = 0n;
   // Bound work independently of the caller. Never approve a partial scan.
   let size = 0;
-  const text: {value: string; context: string}[] = [];
+  const title = titleContext(inputs, job);
+  const text: {value: string; context: string; continuation: string}[] = [];
   for (const input of inputs) {
     size += input.length + 1;
     if (size > 262144) return { action: "review", reasons: ["TEXT_LIMIT"], mask: 1n << 28n };
     const context = fold(reviewText(input))
       .replace(/[^\p{L}\p{N}]+/gu, part => /[.!?;\n。！？]/u.test(part) ? "." : " ");
-    text.push({ value: context.replaceAll(".", " "), context });
+    text.push({ value: context.replaceAll(".", " "), context, continuation: title && input === title.title ? title.continuation : "" });
   }
   for (const rule of rules) {
     const occurrences = new RegExp(rule.pattern.source, "gu");
-    const applied = text.some(({ value, context }) => {
+    const applied = text.some(({ value, context, continuation }) => {
       for (const match of value.matchAll(occurrences)) {
-        if (!descriptiveMention(rule.code, context, match.index!, match[0])) return true;
+        if (!descriptiveMention(rule.code, context, match.index!, match[0], continuation)) return true;
       }
       return false;
     });
