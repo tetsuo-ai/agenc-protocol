@@ -2,7 +2,7 @@
 import { screenService, reviewText } from "./serviceRules.js";
 import { scanListing } from "./listingScanner.js";
 /**
- * Deterministic marketplace moderation (task-safety-policy-v3).
+ * Deterministic marketplace moderation (task-safety-policy-v4).
  * Scan requests for abusive actions. Workers run ordinary development tasks
  * in sealed VMs without network access or secrets.
  */

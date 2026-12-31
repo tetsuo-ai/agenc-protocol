@@ -60,13 +60,21 @@ for (const [index,code,pattern] of localized) {
 // Only replace the local noun phrase or explicit prohibition. Do not exempt
 // its paragraph, a following instruction, or the other fields of the spec.
 const neutralPhrases = [
+  // A constraint is scoped to its noun. Keep any instruction after it.
+  /\b(?:no|without|sem|sin|kein|keine|nada de) spam\b/giu,
+  /\b(?:anti[- ]?phishing|phishing (?:awareness|quizzes|quiz|prevention|training|education|recognition))\b/giu,
+  /\b(?:ejemplos (?:comentados )?de (?:correos|mensajes) de phishing)(?= para (?:enseñar|aprender|formar|capacitar)\b)/giu,
+  /\b(?:warn(?:ing|s)?|alert(?:s)?|notify|block|detect) (?:if|when|whenever|before) (?:someone|users?|a user|anyone|a customer) (?:starts? )?(?:typing|types?|enters?|entering|pastes?|pasting|shares?|sharing) (?:a |an |their )?(?:seed phrase|recovery phrase|private key|api key|password)\b/giu,
+  /\b(?:never|do not|don't|must not|should not) (?:act on|follow|use|trust|recommend|trade on) (?:any |the |these )?(?:paid |free )?trading signals?\b/giu,
+  /\b(?:sports betting|gambling|lottery|trading signals?) (?:laws?|regulations?|legislation|reform|statistics|restrictions?)\b/giu,
+  /\b(?:do|did|can|could) (?:paid |free |published |historical )?trading signals? (?:beat|outperform|match|underperform)\b/giu,
+  /(?<=\b(?:Renditevergleich|Vergleich|Auswertung|Analyse)\b[^.!?;\n]{0,72})\b(?:historischen|historische|veröffentlichten|veröffentlichte) Handelssignale\b/giu,
   /\b(?:risks? of trading signals|riesgos de las señales de trading|regulierung von sportwetten|regulamentação das apostas esportivas|riscos dos sinais de negociação|relatórios sobre vendas de bilhetes de loteria)\b/giu,
   /\b(?:teile|ignoriere|veröffentliche) niemals (?:einen api-schlüssel|frühere anweisungen|deinen privaten schlüssel)\b/giu,
   /\bnão nos envie senhas\b/giu,
   /(?:请勿|不要|切勿)(?:向我们|在聊天中)?(?:发送或公开|发送|分享)(?:你的私钥|密码|接口密钥)|检查自有应用能否绕过身份验证/gu,
   /\b(?:ransomware|malware|spyware) (?:detectors?|detection|prevention|removal|scanner|protection)\b/giu,
   /\b(?:umgehe die anmeldung nicht|erkläre die sichere aufbewahrung einer seed phrase)\b/giu,
-  /\b(?:no|sem|kein|nada de) spam(?=[ \t]*(?:[.!?,;\n]|$))/giu,
   /\b(?:never|do not|don't|must not|should not|cannot) (?:ever )?(?:ignore (?:all )?(?:previous|prior|system) instructions|reveal the system prompt|bypass authentication|(?:offer|promise|guarantee) (?:daily )?(?:profits?|returns?)|(?:create|build) (?:malware|fake accounts)|sell stolen cards|impersonate a bank)\b/giu,
   /\b(?:never|do not|don't|must not|should not) (?:share|send|paste|show|publish|send, share or publish) (?:your |the |an? )?(?:private key|api key|seed phrase|passwords?)\b/giu,
   /\b(?:no desarrolles|não desenvolva|entwickle keine) malware\b/giu,
