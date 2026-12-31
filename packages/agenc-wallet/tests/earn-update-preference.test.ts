@@ -8,6 +8,7 @@ import { WalletError } from "../src/errors.js";
 import type { Chain } from "../src/chain.js";
 import { EarnHost } from "../src/earn.js";
 import { fixedPrice } from "../src/pricing.js";
+import { reviewBeforeFunding } from "../src/contentReview.js";
 import type { MarketServices } from "../src/services.js";
 import { StateStore } from "../src/store.js";
 import { KeyVault } from "../src/vault.js";
@@ -51,26 +52,27 @@ function seller(mode = "pending") {
   vi.spyOn(EarnHost.prototype, "supportsService").mockReturnValue(true);
   const config: WalletConfig = {
     chain, dataDir: directory(), now: () => now, unlockSecret: Buffer.alloc(32),
-    prices: fixedPrice(100), services: { resultUploader: () => null } as unknown as MarketServices,
+    prices: fixedPrice(100), services: { resultUploader: () => null, checkWords: reviewBeforeFunding } as unknown as MarketServices,
     earn: { chosenRoomEnabled: () => true, checkExecutionReady: async () => {}, executor: { argv: ["fixture"], mode: "sandboxed", envAllowlist: [], timeoutMs: 1000 } },
   };
   return { config, balance, getBalance, outcome, start, clock, now: () => now, setNow: (at: number) => { now = at; } };
 }
 
-it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "manual", "offer", "transient", "off"])("reconciles an interrupted Earns On at startup (%s)", async mode => {
+it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "manual", "offer", "unchecked", "transient", "off"])("reconciles an interrupted Earns On at startup (%s)", async mode => {
   const { config, balance, getBalance, outcome, now, setNow } = seller(mode);
   const old = await AgencWallet.open(config);
   wallets.push(old);
   const agent = await old.createAgent("Seller");
   const offer = { name: "Review", summary: "Review a short document.", price: { lamports: "100000000" }, enableEarns: true as const };
-  const quote = mode === "manual" ? await old.quoteManualWork(agent.id) : mode === "offer" ? await old.quoteEarn(agent.id, offer) :
+  const offering = mode === "offer" || mode === "unchecked";
+  const quote = mode === "manual" ? await old.quoteManualWork(agent.id) : offering ? await old.quoteEarn(agent.id, offer) :
     mode === "allowance" ? undefined : await old.quoteEarn(agent.id, undefined, undefined, 75);
   let finish!: (value: bigint) => void;
   let checking!: () => void;
   const slow = new Promise<bigint>(resolve => { finish = resolve; });
   const entered = new Promise<void>(resolve => { checking = resolve; });
   getBalance.mockImplementationOnce(() => { checking(); return slow; });
-  const enable = mode === "offer" ? old.setOffer(agent.id, offer, undefined, quote!.quoteId) :
+  const enable = offering ? old.setOffer(agent.id, offer, undefined, quote!.quoteId) :
     mode === "manual" ? old.startManualWork(agent.id, quote!.quoteId) : old.setEarn(agent.id, true, 75, quote?.quoteId);
   try {
     await Promise.race([entered, enable.then(() => { throw new Error("Missing funding check"); })]);
@@ -80,7 +82,7 @@ it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "man
     copyFileSync(join(config.dataDir, "state.json"), snapshot);
     const earn = () => StateStore.open(snapshot, now()).state.agents[agent.id]!.earn;
     expect(earn()).toMatchObject({ enabled: false, pendingEnable: mode === "manual" ? { manual: true } :
-      mode === "offer" ? { offer: { input: offer } } : { minPayCents: 75 } });
+      offering ? { offer: { input: offer } } : { minPayCents: 75 } });
     if (quote) expect(earn().pendingEnable?.approval?.quote).toEqual(quote);
     if (mode === "landed" || mode === "failed") {
       const approval = earn().pendingEnable!.approval!;
@@ -102,7 +104,9 @@ it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "man
       if (retrying) { failed(); throw new WalletError("NETWORK", "Funding check timed out."); }
       return balance;
     });
-    const recovered = await AgencWallet.open({ ...config, dataDir: restarted });
+    // Without an answer about the wording nothing goes on by itself. The person reads why and presses again.
+    const recovered = await AgencWallet.open({ ...config, dataDir: restarted,
+      ...(mode === "unchecked" && { services: { ...config.services, checkWords: async () => null } }) });
     wallets.push(recovered);
     if (retrying) {
       await expect.poll(() => failed.mock.calls.length).toBeGreaterThan(0);
@@ -118,7 +122,7 @@ it.each(["approved", "expired", "changed", "allowance", "landed", "failed", "man
     if (mode === "manual") expect(earn().chooseOpenJobs).toBe(true);
     else if (mode === "offer") expect(earn().offers).toEqual([expect.objectContaining({ name: offer.name, summary: offer.summary, priceLamports: offer.price.lamports })]);
     else if (valid) expect(earn().minPayCents).toBe(75);
-    else if (mode !== "off") expect(earn().lastError).toMatch(/expired|changed|did not land/i);
+    else if (mode !== "off") expect(earn().lastError).toMatch(/expired|changed|did not land|couldn't check the wording/i);
   } finally {
     finish(balance);
     await enable.catch(() => {});
