@@ -200,8 +200,8 @@ const CHECK_MS = 1000 / 1.5;
 const CHECKS_AT_ONCE = 8;
 /** A call that stands in line on a counted connection looks again this often: an answer may have said more. */
 const LOOK_AGAIN_MS = 100;
-/** The order of that line: what somebody said yes to, what was asked for, and what is only shown. */
-const YES = 0, ASKED = 1, SHOWN = 2;
+/** The order of that line: what somebody said yes to, an order that an agent takes by itself, what was asked for, and what is only shown. */
+const YES = 0, TAKE = 1, ASKED = 2, SHOWN = 3;
 /** What is only shown leaves so many quick calls to the others: a price and the hire after it. */
 const CALLS_FOR_OTHERS = 40;
 /** Each of them has a turn after this time, so that a window does not stand still behind a long list. */
@@ -236,7 +236,7 @@ export class RpcLimit {
   readonly #minute: ServerMinute | PublicShare | undefined;
   /** Everybody who waits there, in the order they go, and when somebody of each rank went last. */
   readonly #line: Waiting[] = [];
-  readonly #went = [YES, ASKED, SHOWN].map(() => Number.NEGATIVE_INFINITY);
+  readonly #went = [YES, TAKE, ASKED, SHOWN].map(() => Number.NEGATIVE_INFINITY);
   #underWay = 0;
   #checks = Number.NEGATIVE_INFINITY;
   // All calls on the included connection count, even an idle poll or an extra copy.
@@ -513,7 +513,7 @@ export class RpcLimit {
   #first(now: number) {
     const line = this.#ready(now);
     // Signed approvals cannot wait behind reads while their blockhash ages.
-    const send = line.find(row => row.rank === YES && row.method === "sendTransaction");
+    const send = line.find(row => row.rank <= TAKE && row.method === "sendTransaction");
     if (send) return send;
     const first = line.find(({ rank, since }) => now >= this.#pausedUntil && now - Math.max(since, this.#went[rank]!) >= STANDSTILL_MS) ?? line[0] ?? this.#line[0];
     return first === this.#line[0] && first?.rank === SHOWN && now < this.#stepUntil && now - Math.max(first.since, this.#went[SHOWN]!) < STANDSTILL_MS ? undefined : first;
@@ -526,7 +526,7 @@ export class RpcLimit {
   async #standInLine({ signal, wait, remaining, urgent, method }: NonNullable<Parameters<RpcLimit["run"]>[1]>): Promise<void> {
     const minute = this.#minute, waitedFor = !minute && (wait === "approved" || wait === "asked");
     const claim = pickup.getStore()?.active === true;
-    const rank = claim || wait === "approved" ? YES : (minute ? wait === "display" : wait !== "asked" && wait !== "always") ? SHOWN : ASKED;
+    const rank = wait === "approved" ? YES : claim ? TAKE : (minute ? wait === "display" : wait !== "asked" && wait !== "always") ? SHOWN : ASKED;
     const me: Waiting = { rank, since: this.#now(), method, call: () => {} };
     const next = this.#line.findIndex(other => other.rank > rank);
     this.#line.splice(next < 0 ? this.#line.length : next, 0, me);
@@ -534,9 +534,12 @@ export class RpcLimit {
       for (;;) {
         signal?.throwIfAborted();
         const now = this.#now(), left = remaining?.() ?? Infinity;
-        const until = claim ? Math.max(this.#pausedUntil, this.#claimHeldUntil) : this.#pausedUntil;
+        // A take waits as long as the server itself named. A pause of ours holds only what the agent does alone:
+        // what a person said yes to goes on at the pace of the pause, as every approved step does.
+        const held = claim ? this.#claimHeldUntil : Number.NEGATIVE_INFINITY;
+        const until = Math.max(this.#pausedUntil, held);
         const paused = now < until;
-        const through = !claim && (rank === YES || waitedFor || (!minute && wait === "always" && urgent?.() === true));
+        const through = now >= held && (wait === "approved" || waitedFor || (!minute && wait === "always" && urgent?.() === true));
         const tooLong = claim ? until - now > this.#maxPauseMs : wait !== "always" && until - now > this.#maxWaitMs;
         if (left <= 0 || (paused && !through && tooLong)) {
           this.counts.heldBack += 1;

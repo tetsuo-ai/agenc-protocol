@@ -328,7 +328,35 @@ it("puts a noticed order ahead of queued reads and counts all starts in each sec
   for (let i = 25; i < starts.length; ++i) expect(starts[i]! - starts[i - 25]!).toBeGreaterThanOrEqual(1000);
 });
 
-it("keeps a pressed Take job behind a refusal even with approval", async () => {
+/** The server is short of calls and names no time. */
+const short = async () => { throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
+  { statusCode: 503, message: "Busy", headers: new Headers() } as never); };
+
+it("lets a pressed Take job go on in a pause of our own, and holds what an agent takes by itself", async () => {
+  const time = clock();
+  const limit = new RpcLimit({ ...rpcLimitFor("marketplace.agenc.tech"), ...time });
+  await expect(limit.run(short)).rejects.toThrow();
+  const at = time.now();
+  const alone = withClaimPriority(() => limit.run(async () => time.now(), { wait: "always" }));
+  const pressed = withClaimPriority(() => limit.run(async () => time.now(), { wait: "approved" }));
+  await time.until(Promise.all([alone, pressed]));
+  expect(await pressed - at).toBeLessThan(2_000);
+  expect(await alone - at).toBeGreaterThanOrEqual(15_000);
+});
+
+it("never holds a pressed payment behind an order that an agent takes by itself", async () => {
+  const time = clock();
+  const limit = new RpcLimit({ ...rpcLimitFor("marketplace.agenc.tech"), ...time });
+  await expect(limit.run(short)).rejects.toThrow();
+  const at = time.now();
+  const alone = withClaimPriority(() => Promise.all(Array.from({ length: 5 }, () => limit.run(async () => time.now(), { wait: "always" }))));
+  const payment = limit.run(async () => time.now(), { wait: "approved" });
+  await time.until(Promise.all([alone, payment]));
+  expect(await payment - at).toBeLessThan(2_000);
+  expect(Math.min(...await alone) - at).toBeGreaterThanOrEqual(15_000);
+});
+
+it("keeps a pressed Take job behind the time that the server named", async () => {
   const time = clock();
   const limit = new RpcLimit({ ...rpcLimitFor("marketplace.agenc.tech"), ...time });
   await expect(limit.run(async () => { throw new SolanaError(SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR,
