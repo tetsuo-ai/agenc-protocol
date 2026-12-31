@@ -112,6 +112,8 @@ import {
   hexToBytes,
   loadState,
   pendingOwnerClaim,
+  rememberDecline,
+  WORK_DECLINED,
   isSignatureOnlyAutomaticClaim,
   MAX_JOB_TITLE_CHARS,
   MAX_UNSETTLED_SUBMISSIONS,
@@ -1390,8 +1392,10 @@ export function giveUpJob(
     reason: string;
     rewardAmount?: string;
     claimReleased: boolean;
+    declinedBuyer?: Address;
   },
 ): FailedJob {
+  if (details.declinedBuyer) rememberDecline(state, details.declinedBuyer);
   const reason = reasonLine(details.reason);
   const rewardAmount =
     details.rewardAmount ??
@@ -1424,11 +1428,12 @@ export function giveUpJob(
   ];
   // Only a job whose work ran says something about this worker: one whose
   // description could not be read, or that was too large to run, ran
-  // nothing, and a buyer cancelling is not the worker failing. A job counts
-  // when any of its tries ran its work, whatever its last failure was.
+  // nothing, and a buyer cancelling is not the worker failing. A decline
+  // returned with the deposit intact leaves the streak alone too.
+  const returnedDecline = details.declinedBuyer && details.claimReleased;
   const ranWork =
     marker.ranWork === true || marker.execution !== undefined || marker.submission !== undefined;
-  if (details.cause !== "cancelled" && details.cause !== "released" && ranWork) {
+  if (details.cause !== "cancelled" && details.cause !== "released" && ranWork && !returnedDecline) {
     state.consecutiveFailures += 1;
     const limit = Math.max(
       1,
@@ -1712,7 +1717,7 @@ export const ORDER_INPUT_MISSING = "something that the order names could not be 
 /** The start of the reason of a job whose result lacks the pull request it asks for. Its program did run. */
 export const MISSING_PULL_REQUEST = "The required GitHub pull request is missing. No delivery was submitted";
 /** The start of the reason of a job whose result only says that the work was not done (`onlyDeclines`). Its program did run. */
-export const WORK_DECLINED = "The AI model declined the work. No delivery was submitted";
+export { WORK_DECLINED };
 
 /** Room for what became of the claim, after why its job failed. */
 const RELEASE_NOTE_CHARS = 80;
@@ -1799,6 +1804,7 @@ async function giveUpForSellerSetup(
       : failed.chosen ? failure + kept : failure,
     rewardAmount: decodedTask.rewardAmount.toString(),
     claimReleased: released,
+    ...(failure === WORK_DECLINED && { declinedBuyer: decodedTask.creator }),
   });
 }
 
@@ -2759,6 +2765,12 @@ async function processAdmittedCandidate(ctx: WorkerContext, agent: WorkerAgent, 
   if (!reboundVerdict.ok) {
     ctx.log({ event: "task.skipped", task, reason: reboundVerdict.reason });
     return { status: "skipped", task, reason: reboundVerdict.reason };
+  }
+
+  if (!chosen && state.declinedBuyers?.some(row => row.buyer === decodedTask.creator && row.previous !== undefined)) {
+    const reason = "The model declined two orders from this buyer. Automatic orders wait 24 hours.";
+    ctx.log({ event: "task.skipped", task, reason });
+    return { status: "skipped", task, reason };
   }
 
   // Resolve canonical hire provenance before fetching external content,
@@ -3809,6 +3821,18 @@ export async function resumeOpenClaim(
     });
     return { status: "submitted", task, record };
   }
+  // A declined order has no delivery to recover. The job can already belong to another worker.
+  const heldDecline = marker.ownerDecision && marker.lastFailure?.startsWith(WORK_DECLINED) &&
+    marker.phase === "claimed" && !marker.execution && !marker.submission &&
+    marker.revisionSubmissionCount === undefined && !submission;
+  if (heldDecline && !claim && decodedTask &&
+      decodedTask.status !== TaskStatus.Completed && decodedTask.status !== TaskStatus.Cancelled) {
+    // Confirm absence on the same poll. A single stale read can predate our claim.
+    if (await readClaim(ctx, agent, task)) return { status: "held", task };
+    giveUpJob(ctx, state, marker, { cause: "expired", reason: WORK_DECLINED, claimReleased: true,
+      rewardAmount: decodedTask.rewardAmount.toString() });
+    return null;
+  }
   const canonicalLifecycleGone =
     claim === null &&
     submission === null &&
@@ -3886,6 +3910,12 @@ export async function resumeOpenClaim(
       (marker.phase !== "submitting" && deliverBy > 0 && now > deliverBy) ||
       (claimEnds > 0 && now > claimEnds))
     ) {
+      if (heldDecline && claimEnds > 0 && now > claimEnds) {
+        // Keep the unreclaimed deposit on record. Only the owner may spend to close this account.
+        giveUpJob(ctx, state, marker, { cause: "expired", reason: WORK_DECLINED, claimReleased: false,
+          rewardAmount: decodedTask.rewardAmount.toString() });
+        return null;
+      }
       if (marker.chosen) {
         if (!marker.ownerDecision) {
           const state = loadState(ctx.stateDir);

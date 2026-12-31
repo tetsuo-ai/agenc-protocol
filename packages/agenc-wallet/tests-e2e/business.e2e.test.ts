@@ -210,7 +210,8 @@ it("rehydrates a buyer decision, its prior dismissal and the current deadline on
   );
   await world.wallet.close();
   world.wallet = await world.reopen();
-  expect(world.wallet.jobInbox().actions).toEqual([]);
+  expect(world.wallet.jobInbox(buyer.id).actions).toEqual([]);
+  expect(world.wallet.jobInbox().actions).toContainEqual({ ...action, stage: "soon" });
 }, 30000);
 
 it("restores a verified draft and assets, reconciles a pending signature and waits for fresh device consent", async () => {

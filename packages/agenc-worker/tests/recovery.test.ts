@@ -823,7 +823,7 @@ describe("transaction-boundary recovery", () => {
     });
   });
 
-  it.each(["current", "outside seller", "edited", "tampered", "missing", "cheap-own", "cheap-open", "cheap-other", "above-max", "missing-budget", "missing-private-room"])("keeps service verification, funding and floor boundaries: %s", async (mode) => {
+  it.each(["current", "outside seller", "edited", "tampered", "missing", "cheap-own", "cheap-open", "cheap-other", "above-max", "declined twice", "missing-budget", "missing-private-room"])("keeps service verification, funding and floor boundaries: %s", async (mode) => {
     const stateDir = mkdtempSync(
       path.join(tmpdir(), "agenc-worker-revision-5-hire-"),
     );
@@ -915,6 +915,14 @@ describe("transaction-boundary recovery", () => {
     if (mode.startsWith("cheap")) {
       ctx.config.minRewardLamports = REWARD + 1n;
       ctx.acceptServiceHiresBelowMinReward = true;
+    }
+    if (mode === "declined twice") {
+      const at = Date.now();
+      saveState(stateDir, { ...emptyState(), declinedBuyers: [{ buyer: CREATOR, at, previous: at - 1000 }] });
+      expect(await processCandidate(ctx, agent, candidate)).toMatchObject({ status: "skipped", reason: expect.stringContaining("declined") });
+      expect(asked).toEqual([]);
+      expect(claimTaskWithJobSpec).not.toHaveBeenCalled();
+      return;
     }
     if (mode === "cheap-open") accounts.delete(hireRecordPda);
     if (mode === "cheap-other") {

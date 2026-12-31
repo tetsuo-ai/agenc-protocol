@@ -15,6 +15,7 @@ import {
   getCreatorStatsSize,
 } from "@tetsuo-ai/marketplace-sdk";
 import { afterEach, describe, expect, it } from "vitest";
+import { pendingJobAction } from "../src/action-inbox.js";
 import type { JobView } from "../src/client/types.js";
 import type { Chain } from "../src/chain.js";
 import { MAX_JOB_PREVIEW_BYTES } from "../src/list-preview.js";
@@ -78,6 +79,7 @@ const request = (id: string, patch: Partial<JobRecord>): JobRecord =>
   job(id, { kind: "request", listing: "", title: "A haiku about rain", ...patch });
 
 interface Opened {
+  config: WalletConfig;
   wallet: AgencWallet;
   clock: { now: number };
   /** The records of the balance and of the agent, which their first turn-down or cancel starts. */
@@ -139,6 +141,7 @@ async function walletWith(jobs: (agentId: string) => JobRecord[]): Promise<Opene
   const records = { main: mainRecord, agent: agentRecord };
   const ours = new Set<string>([mainRecord, agentRecord]);
   return {
+    config,
     wallet,
     clock,
     records,
@@ -170,6 +173,42 @@ const open = (agentId: string): JobRecord[] => [
     createdAt: NOW - 4,
   }),
 ];
+
+describe("job reminders", () => {
+  it("keeps the owner's 12-hour and 1-hour notices after the agent dismisses a review", async () => {
+    const { wallet, clock } = await walletWith(agentId => [job("review", { agentId })]);
+    const action = wallet.jobInbox().actions[0]!;
+    expect(wallet.dismissJobAction(action.id, "other").dismissed).toBe(false);
+    expect(wallet.dismissJobAction(action.id, action.agentId).dismissed).toBe(true);
+    for (const hours of [12, 1]) {
+      clock.now = action.dueAt! - hours * 60 * MINUTE;
+      expect(wallet.jobInbox(action.agentId).actions).toEqual([]);
+      expect(wallet.jobInbox().actions).toEqual([{ ...action, stage: hours === 1 ? "soon" : "new" }]);
+    }
+    expect(wallet.dismissJobAction(action.id).dismissed).toBe(true);
+    expect(wallet.jobInbox().actions).toEqual([]);
+    expect(wallet.jobInbox(action.agentId).actions).toEqual([]);
+  });
+
+  it("keeps both kinds of dismissal while a ledger is missing, including older owner dismissals", async () => {
+    const { wallet, config } = await walletWith(() => []);
+    await wallet.close();
+    const jobs = [job("one", { agentId: "a" }), job("two", { agentId: "a" })];
+    const [one, two] = jobs.map(entry => pendingJobAction(entry, NOW)!);
+    const file = path.join(config.dataDir, "state.json");
+    StateStore.open(file, NOW).update(draft => {
+      draft.actionInbox = [{ ...one!, dismissed: true }, { ...two!, dismissedByAgent: "a" }];
+    });
+    const missing = await AgencWallet.open(config);
+    expect(missing.jobInbox().actions).toEqual([]);
+    await missing.close();
+    StateStore.open(file, NOW).update(draft => { for (const entry of jobs) draft.jobs[entry.id] = entry; });
+    const back = await AgencWallet.open(config);
+    wallets.push(back);
+    expect(back.jobInbox("a").actions).toEqual([]);
+    expect(back.jobInbox().actions).toEqual([two]);
+  });
+});
 
 describe("the job list a panel reads", () => {
   it("shortens long agreed terms in its row, and the job itself keeps them whole", async () => {

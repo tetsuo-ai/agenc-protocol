@@ -240,6 +240,8 @@ export type WorkerState = {
   submissions: SubmissionRecord[];
   /** Jobs given up, oldest first. Absent on disk while empty. */
   failedJobs: FailedJob[];
+  /** Last two declines per buyer, in milliseconds, oldest buyer first. */
+  declinedBuyers?: { buyer: string; at: number; previous?: number }[];
   /** Jobs given up in a row; a delivered job resets it. Absent on disk while 0. */
   consecutiveFailures: number;
   /** No new job is taken while set. Absent on disk while null. */
@@ -620,10 +622,43 @@ function reasonLine(value: unknown, label: string): string {
   return parsed;
 }
 
+export const WORK_DECLINED = "The AI model declined the work. No delivery was submitted";
+
+const DAY_MS = 24 * 60 * 60_000;
+const MAX_DECLINED_BUYERS = 50;
+
+export function rememberDecline(state: WorkerState, buyer: string): void {
+  const at = Date.now();
+  const recent = state.declinedBuyers ?? [];
+  const previous = recent.find(row => row.buyer === buyer)?.at;
+  state.declinedBuyers = [...recent.filter(row => row.buyer !== buyer),
+    { buyer, at, ...(previous !== undefined && previous <= at && at - previous < DAY_MS && { previous }) },
+  ].slice(-MAX_DECLINED_BUYERS);
+}
+
+function declinedBuyers(value: unknown) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_DECLINED_BUYERS) fail("invalid root.declinedBuyers");
+  const now = Date.now();
+  return value.map((item, index) => {
+    const label = `root.declinedBuyers[${index}]`;
+    const row = record(item, label);
+    exactKeys(row, label, ["buyer", "at"], ["previous"]);
+    const { at, previous } = row;
+    if (typeof at !== "number" || !Number.isSafeInteger(at) ||
+        (previous !== undefined && (typeof previous !== "number" || !Number.isSafeInteger(previous))))
+      fail(`${label} has an invalid time`);
+    return { buyer: taskAddress(row.buyer, label + ".buyer"), at,
+      ...(previous !== undefined && previous <= at && at - previous < DAY_MS && { previous }) };
+  }).filter(row => row.at <= now && now - row.at < DAY_MS);
+}
+
 /** An older worker did not record who could release an exhausted claim. */
 export function pendingOwnerClaim(state: WorkerState): FailedJob | undefined {
   if (state.openClaim) return undefined;
+  // An expired decline can still have an account. Do not put it back in the work slot.
   return state.failedJobs.find(job => job.chosen && !job.claimReleased &&
+    !(job.cause === "expired" && job.reason.startsWith(WORK_DECLINED)) &&
     !state.submissions.some(submission => submission.task === job.task));
 }
 
@@ -807,7 +842,7 @@ function currentState(value: unknown): WorkerState {
     parsed,
     "root",
     ["version", "agentIdHex", "openClaim", "totalEarnedBaseline", "submissions"],
-    ["failedJobs", "consecutiveFailures", "pause"],
+    ["failedJobs", "consecutiveFailures", "pause", "declinedBuyers"],
   );
   if (parsed.version !== WORKER_STATE_VERSION) {
     fail(`unsupported version ${String(parsed.version)}`);
@@ -862,7 +897,9 @@ function currentState(value: unknown): WorkerState {
   if (failedJobs.length > MAX_PARSED_SUBMISSIONS) {
     fail(`root.failedJobs exceeds the ${MAX_PARSED_SUBMISSIONS} record parse limit`);
   }
+  const recent = declinedBuyers(parsed.declinedBuyers);
   return {
+    ...(recent.length && { declinedBuyers: recent }),
     version: WORKER_STATE_VERSION,
     agentIdHex: agentIdHex as string | null,
     openClaim: parsedOpenClaim,

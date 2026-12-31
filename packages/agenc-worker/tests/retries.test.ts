@@ -7,7 +7,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { address, type Address, type Instruction, type TransactionSigner } from "@solana/kit";
+import { address, getAddressDecoder, type Address, type Instruction, type TransactionSigner } from "@solana/kit";
 import {
   DependencyType,
   findClaimPda,
@@ -15,6 +15,7 @@ import {
   findTaskSubmissionPda,
   getTaskClaimEncoder,
   getTaskEncoder,
+  getTaskMarkerEncoder,
   getTaskJobSpecEncoder,
   getTaskSubmissionEncoder,
   RELEASE_CLAIM_DISCRIMINATOR,
@@ -111,13 +112,13 @@ function taskData(status: TaskStatus, overrides: Partial<TaskArgs> = {}): Uint8A
   );
 }
 
-function claimData(claimedAt = 1_700_000_000n): Uint8Array {
+function claimData(claimedAt = 1_700_000_000n, task: Address = TASK, expiresAt = 4_000_000_000n): Uint8Array {
   return new Uint8Array(
     getTaskClaimEncoder().encode({
-      task: TASK,
+      task,
       worker: WORKER,
       claimedAt,
-      expiresAt: 4_000_000_000n,
+      expiresAt,
       completedAt: 0n,
       proofHash: new Uint8Array(32),
       resultData: new Uint8Array(64),
@@ -133,11 +134,11 @@ function claimData(claimedAt = 1_700_000_000n): Uint8Array {
 let heldJobSpec: () => Promise<Uint8Array> = async () => new Uint8Array();
 
 /** A worker holding a claim on TASK, whose work exits with an error every time. */
-async function heldJob(options: { uri?: string; instructions?:string; task?: Uint8Array; inARow?: number; acceptance?: string[] } = {}) {
+async function heldJob(options: { uri?: string; instructions?:string; task?: Uint8Array; inARow?: number; acceptance?: string[] } = {}, task: Address = TASK) {
   const stateDir = mkdtempSync(path.join(tmpdir(), "agenc-worker-retries-"));
   const state = emptyState();
   state.openClaim = {
-    task: TASK,
+    task,
     claimedAt: "2026-11-19T00:00:00.000Z",
     phase: "claimed",
     title: "Write a line",
@@ -153,16 +154,16 @@ async function heldJob(options: { uri?: string; instructions?:string; task?: Uin
       payload,
     }),
   );
-  const [jobSpecPda] = await findTaskJobSpecPda({ task: TASK });
-  const [claimPda] = await findClaimPda({ task: TASK, bidder: WORKER });
+  const [jobSpecPda] = await findTaskJobSpecPda({ task });
+  const [claimPda] = await findClaimPda({ task, bidder: WORKER });
   const accounts = new Map<Address, Uint8Array>([
-    [TASK, options.task ?? taskData(TaskStatus.InProgress)],
-    [claimPda, claimData()],
+    [task, options.task ?? taskData(TaskStatus.InProgress)],
+    [claimPda, claimData(undefined, task)],
     [
       jobSpecPda,
       new Uint8Array(
         getTaskJobSpecEncoder().encode({
-          task: TASK,
+          task,
           creator: CREATOR,
           jobSpecHash: digest.bytes,
           jobSpecUri: options.uri ?? SPEC_URI,
@@ -1358,6 +1359,105 @@ describe("a Core room try that failed with its spend written down", () => {
     expect(readFileSync(path.join(ledger, "0"), "utf8")).toBe("6");
     expect(existsSync(path.join(ledger, "1"))).toBe(false);
   });
+});
+
+describe("orders the model declines", () => {
+  const hour = 3_600_000;
+  const second = address("9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin");
+  const next = getAddressDecoder().decode(new Uint8Array(32).fill(91));
+
+  async function decline(task: Address = TASK, age = 60, prior = emptyState()) {
+    const held = await heldJob({}, task);
+    const { ctx, stateDir, accounts } = held;
+    saveState(stateDir, { ...prior, openClaim: loadState(stateDir).openClaim });
+    const [claim] = await findClaimPda({ task, bidder: WORKER });
+    accounts.set(claim, claimData(BigInt(1_800_000_000 - age), task));
+    const send = vi.fn(async () => ({ signature: "release-sig" }));
+    ctx.client = { send } as unknown as MarketplaceClient;
+    ctx.config.executor = [process.execPath, "-e", `console.log("I can't help with that.")`, "{prompt}"];
+    expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "execution-failed", reason: expect.stringContaining("declined") });
+    return { ...held, claim, send, state: loadState(stateDir) };
+  }
+
+  async function offer(stateDir: string, buyer: Address = CREATOR, byHand = false) {
+    const { ctx, accounts, events } = await heldJob({}, next);
+    accounts.delete((await findClaimPda({ task: next, bidder: WORKER }))[0]);
+    accounts.set(next, taskData(TaskStatus.Open, { creator: buyer, deadline: 1_800_086_400n, constraintHash: new TextEncoder().encode("agenc-manual-validation-v2-seed!") }));
+    const candidate = { task: next, creator: CREATOR, rewardAmount: REWARD, rewardMint: null, requiredCapabilities: 1n };
+    const outcome = await processCandidate({ ...ctx, stateDir, dryRun: true }, agent, candidate, byHand ? { inspect: vi.fn() } : {});
+    return { outcome, events };
+  }
+
+  it("records the returned order without changing a streak of two failures", async () => {
+    const { state } = await decline(TASK, 60, { ...emptyState(), consecutiveFailures: 2 });
+    expect(state).toMatchObject({ openClaim: null, consecutiveFailures: 2, pause: null,
+      failedJobs: [{ claimReleased: true, reason: expect.stringContaining("declined") }] });
+  });
+
+  it("skips only automatic orders from that buyer for 24 hours from the second decline", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const first = await decline();
+      expect((await offer(first.stateDir)).outcome).toMatchObject({ status: "dry-run" });
+      vi.setSystemTime(Date.now() + 23 * hour);
+      const two = await decline(second, 60, first.state);
+      vi.setSystemTime(Date.now() + 24 * hour - 1);
+      const { outcome, events } = await offer(two.stateDir);
+      expect(outcome).toMatchObject({ status: "skipped", reason: expect.stringContaining("declined") });
+      expect(events).toContainEqual({ event: "task.skipped", task: next, reason: expect.stringContaining("declined") });
+      expect((await offer(two.stateDir, WORKER)).outcome).toMatchObject({ status: "dry-run" });
+      expect((await offer(two.stateDir, CREATOR, true)).outcome).toMatchObject({ status: "dry-run" });
+      vi.setSystemTime(Date.now() + 1);
+      expect((await offer(two.stateDir)).outcome).toMatchObject({ status: "dry-run" });
+      expect(loadState(two.stateDir).declinedBuyers ?? []).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("forgets old declines and keeps only the last 50 buyers' addresses and times", async () => {
+    const at = Date.now();
+    const buyers = Array.from({ length: 50 }, (_, i) => ({ buyer: getAddressDecoder().decode(new Uint8Array(32).fill(i + 1)), at }));
+    const { state } = await decline(TASK, 60, { ...emptyState(), declinedBuyers: buyers });
+    expect(state.declinedBuyers).toEqual([...buyers.slice(1), { buyer: CREATOR, at: expect.any(Number) }]);
+    const later = await decline(second, 60, { ...state, declinedBuyers: [{ buyer: CREATOR, at: at - 24 * hour }] });
+    expect(later.state.declinedBuyers).toEqual([{ buyer: CREATOR, at: expect.any(Number) }]);
+    expect((await offer(later.stateDir)).outcome).toMatchObject({ status: "dry-run" });
+  });
+
+  it.each(["expired", "reopened", "cancelled", "closed", "taken by another worker"])(
+    "frees the worker after a held decline when the claim is %s", async end => {
+      const { ctx, accounts, claim, stateDir, send, state } = await decline(TASK, 3601);
+      expect(state.openClaim).toMatchObject({ ownerDecision: true, ranWork: true });
+      expect(await resumeOpenClaim(ctx, agent)).toMatchObject({ status: "held" });
+      if (end === "taken by another worker") {
+        // One missing account read is not proof. The claim is still there on a second read.
+        const read = ctx.readAccount;
+        let missed = false;
+        ctx.readAccount = async key => {
+          if (key !== claim || missed) return read(key);
+          missed = true;
+          return null;
+        };
+        await resumeOpenClaim(ctx, agent);
+        expect(loadState(stateDir).openClaim?.ownerDecision).toBe(true);
+        ctx.readAccount = read;
+      }
+      if (end === "expired") accounts.set(claim, claimData(1_799_996_399n, TASK, 1_799_999_999n));
+      else accounts.delete(claim);
+      if (end === "reopened") accounts.set(TASK, taskData(TaskStatus.Open));
+      if (end === "cancelled") accounts.set(TASK, taskData(TaskStatus.Cancelled));
+      if (end === "closed") accounts.set(TASK, new Uint8Array(getTaskMarkerEncoder().encode({
+        creator: CREATOR, status: TaskStatus.Completed, flags: 3, closedAt: 1_800_000_000n, reserved: new Uint8Array(6),
+      })));
+      expect(await resumeOpenClaim(ctx, agent)).toBeNull();
+      expect(await resumeOpenClaim(ctx, agent)).toBeNull();
+      expect(loadState(stateDir).openClaim).toBeNull();
+      if (end === "expired") {
+        expect(loadState(stateDir)).toMatchObject({ consecutiveFailures: 1, failedJobs: [{ claimReleased: false }] });
+        expect(await releaseOwnClaims(ctx, agent)).toEqual([]);
+      }
+      expect((await offer(stateDir)).outcome).toMatchObject({ status: "dry-run" });
+      expect(send).not.toHaveBeenCalled();
+    });
 });
 
 describe("required pull requests in the real executor loop", () => {

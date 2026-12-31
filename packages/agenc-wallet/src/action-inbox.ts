@@ -5,6 +5,7 @@ import { finalFileMissing, jobStatus } from "./views.js";
 
 export interface SavedAction extends JobAction {
   dismissed?: true;
+  dismissedByAgent?: string;
 }
 const REMIND_BEFORE = 60 * 60 * 1000;
 
@@ -100,15 +101,18 @@ export function projectInbox(
   saved: SavedAction[],
   now: number,
   additional: JobAction[] = [],
-): SavedAction[] {
-  const dismissed = new Set(saved.filter((a) => a.dismissed).map((a) => a.id));
+  agentId?: string,
+): { saved: SavedAction[]; actions: JobAction[] } {
+  const prior = new Map(saved.map(row => [row.id, row]));
   const knownJobs = new Set(jobs.map((job) => job.id));
   const live = jobs
     .flatMap((job) => [pendingJobAction(job, now), unreadableAction(job, now)].flatMap((row) => row ?? []))
-    .concat(additional);
+    .concat(additional)
+    .sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || a.id.localeCompare(b.id));
   const actions: SavedAction[] = live.map((row) => ({
     ...row,
-    ...(dismissed.has(row.id) && { dismissed: true as const }),
+    ...(prior.get(row.id)?.dismissed && { dismissed: true as const }),
+    ...(prior.get(row.id)?.dismissedByAgent === row.agentId && { dismissedByAgent: row.agentId }),
   }));
   // A worker ledger can be temporarily unavailable during room restart.
   // Preserve its dismissal until we actually observe the next job state.
@@ -116,11 +120,15 @@ export function projectInbox(
   actions.push(
     ...saved.filter(
       (row) =>
-        row.dismissed && !visible.has(row.id) && !knownJobs.has(row.jobId),
+        (row.dismissed || row.dismissedByAgent !== undefined) && !visible.has(row.id) && !knownJobs.has(row.jobId),
     ),
   );
-  return actions.sort(
-    (a, b) =>
-      (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || a.id.localeCompare(b.id),
-  );
+  return {
+    saved: actions,
+    actions: live.filter(row => {
+      const previous = prior.get(row.id);
+      return !previous?.dismissed && (agentId === undefined ||
+        (row.agentId === agentId && previous?.dismissedByAgent !== agentId));
+    }),
+  };
 }

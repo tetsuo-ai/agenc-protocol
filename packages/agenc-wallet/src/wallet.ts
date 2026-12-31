@@ -11889,15 +11889,20 @@ export class AgencWallet {
   jobInbox(agentId?: string) {
     const state = this.#store.state;
     const jobs = [...Object.values(state.jobs), ...Object.keys(state.agents).flatMap(id => this.#earnJobs(id))];
-    const actions = projectInbox(jobs, state.actionInbox ?? [], this.#now(), childHireActions(state, this.#now()));
-    if (JSON.stringify(actions) !== JSON.stringify(state.actionInbox ?? []))
-      this.#store.update(draft => { draft.actionInbox = actions; });
-    return { actions: actions.filter(row => !row.dismissed && (agentId === undefined || row.agentId === agentId)) };
+    const now = this.#now();
+    const { saved, actions } = projectInbox(jobs, state.actionInbox ?? [], now, childHireActions(state, now), agentId);
+    if (JSON.stringify(saved) !== JSON.stringify(state.actionInbox ?? []))
+      this.#store.update(draft => { draft.actionInbox = saved; });
+    return { actions };
   }
 
   dismissJobAction(id: string, agentId?: string) {
     if (!this.jobInbox(agentId).actions.some(row => row.id === id)) return { dismissed: false };
-    this.#store.update(draft => { draft.actionInbox!.find(row => row.id === id)!.dismissed = true; });
+    this.#store.update(draft => {
+      const row = draft.actionInbox!.find(row => row.id === id)!;
+      if (agentId === undefined) row.dismissed = true;
+      else row.dismissedByAgent = agentId;
+    });
     this.#emit({ type: "overview" });
     return { dismissed: true };
   }
