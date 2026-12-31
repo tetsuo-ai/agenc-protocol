@@ -15,6 +15,7 @@ import {
   getU16Encoder,
   getU64Encoder,
   type Address,
+  type Signature,
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
@@ -27,13 +28,16 @@ import {
   REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR,
   SERVICE_LISTING_HIRED_EVENT_DISCRIMINATOR,
   TASK_COMPLETED_EVENT_DISCRIMINATOR,
+  TASK_CREATED_EVENT_DISCRIMINATOR,
   getAcceptTaskResultInstructionDataEncoder,
   getAcceptTurnDownInstructionDataEncoder,
   getAutoAcceptTaskResultInstructionDataEncoder,
   getCancelTaskInstructionDataEncoder,
   getCloseTaskInstructionDataEncoder,
   getCompleteTaskInstructionDataEncoder,
+  getCreateTaskHumanlessInstructionDataEncoder,
   getExpireRejectFrozenInstructionDataEncoder,
+  getHireFromListingHumanlessInstructionDataEncoder,
   getResolveRejectFrozenInstructionDataEncoder,
 } from "@tetsuo-ai/marketplace-sdk";
 import { createRpcChain, type RpcChainOptions } from "../src/chain.js";
@@ -155,6 +159,17 @@ describe("a settlement's transaction", () => {
   });
 });
 
+function historyChain(rpc: SettlementHistoryRpc) {
+  const transport = (async ({ payload }: { payload: { id: string; method: string; params: never[] } }) => {
+    const { id, method, params } = payload;
+    const result = method === "getSignaturesForAddress" ? await rpc.getSignaturesForAddress(params[0]!, params[1]!).send()
+      : method === "getTransaction" ? await rpc.getTransaction(params[0]!, params[1]!).send()
+        : { context: { slot: 1n }, value: null };
+    return { jsonrpc: "2.0", id, result };
+  }) as NonNullable<RpcChainOptions["transport"]>;
+  return createRpcChain({ network: "localnet", rpcUrl: "http://127.0.0.1", transport, minRequestGapMs: 0 });
+}
+
 describe("a job's history", () => {
   function history(entries: Array<{ signature: string; err?: unknown; transaction: unknown }>) {
     const fetched: string[] = [];
@@ -232,11 +247,7 @@ describe("a job's history", () => {
 
   it("keeps the place of each look for the connection, and says that it is not done yet", async () => {
     const { rpc, calls } = longHistory(30, 1_030);
-    const transport = (async ({ payload }: { payload: { id: string; method: string; params: never[] } }) => ({ jsonrpc: "2.0", id: payload.id,
-      result: payload.method === "getSignaturesForAddress" ? await rpc.getSignaturesForAddress(...(payload.params as unknown as Parameters<typeof rpc.getSignaturesForAddress>)).send()
-        : payload.method === "getTransaction" ? await rpc.getTransaction(...(payload.params as unknown as Parameters<typeof rpc.getTransaction>)).send()
-          : { context: { slot: 1n }, value: null } })) as unknown as NonNullable<RpcChainOptions["transport"]>;
-    const chain = createRpcChain({ network: "localnet", rpcUrl: "https://rpc.example", transport, minRequestGapMs: 0 });
+    const chain = historyChain(rpc);
     await expect(chain.findSettlementWorker!(TASK)).rejects.toBeInstanceOf(HistoryGoesOn);
     // Another question about the same job has a place of its own.
     expect(await chain.findEndSignature!(TASK)).toBeNull();
@@ -361,6 +372,145 @@ function paidAnswer(logs: string[], signature = "settled", task: Address = PAID_
   settled.meta.logMessages = logs;
   return settled;
 }
+
+describe("both ends of a finished job", () => {
+  const reward = eventLine(REWARD_DISTRIBUTED_EVENT_DISCRIMINATOR, rewardPayload(TASK_ID, WORKER, 1_900_000n, 100_000n));
+  const hire = eventLine(SERVICE_LISTING_HIRED_EVENT_DISCRIMINATOR, hiredPayload(PAID_TASK, BUYER, WORKER));
+  const paid = { worker: WORKER, priceLamports: 2_000_000n, feeLamports: 100_000n, listing: LISTING };
+  const options = { listing: true, includeFrozen: true };
+
+  function row(signature: string, logs: string[] = [], ix?: SentInstruction, inner = false) {
+    const sent = ix ? [asSent(ix)] : [];
+    const tx = answer(inner ? [] : sent, { signature, inner: inner ? sent : [] }) as { meta: Record<string, unknown> };
+    tx.meta.logMessages = logs;
+    return { signature, tx, err: null as unknown };
+  }
+  function job(ix: SentInstruction, creatorAt = 8): SentInstruction {
+    return { ...ix, accounts: ix.accounts.map((key, i) => i === 0 ? PAID_TASK : i === creatorAt ? BUYER : key) };
+  }
+  const closed = row("closed", [], job(tidy()));
+  const accepted = row("accepted", byProgram(reward), job(accept()));
+  const created = eventLine(TASK_CREATED_EVENT_DISCRIMINATOR, Buffer.concat([
+    TASK_ID, Buffer.from(getAddressEncoder().encode(BUYER)), Buffer.alloc(36), // Remaining fields with no mint.
+  ]));
+  const hired = row("hired", byProgram(created, hire));
+  const middle = ["submitted", "claimed", "terms", "funded"].map(name => row(name));
+  const post = job({ programAddress: PROGRAM, accounts: accounts(7, 99),
+    data: Uint8Array.from(getCreateTaskHumanlessInstructionDataEncoder().encode({
+      taskId: TASK_ID, requiredCapabilities: 1n, description: new Uint8Array(64), rewardAmount: 2_000_000n,
+      deadline: 1000n, minReputation: 0, reviewWindowSecs: 3600n, referrer: null, referrerFeeBps: 0,
+    })) }, 5);
+
+  const hireInstruction = job({ programAddress: PROGRAM, accounts: accounts(14, 5),
+    data: Uint8Array.from(getHireFromListingHumanlessInstructionDataEncoder().encode({
+      taskId: TASK_ID, expectedPrice: 2_000_000n, expectedVersion: 1n, reviewWindowSecs: 3600n,
+      referrer: null, referrerFeeBps: 0, moderator: at(9), taskJobSpecHash: TASK_ID,
+    })) }, 12);
+
+  // Count what crosses the transport, including the worker lookup before the facts.
+  function play(rows: ReturnType<typeof row>[]) {
+    const reads: string[] = [], lists: (string | undefined)[] = [];
+    const rpc: SettlementHistoryRpc = {
+      getSignaturesForAddress: (_, { before, limit }) => ({ send: async () => {
+        lists.push(before);
+        const start = before ? rows.findIndex(r => r.signature === before) + 1 : 0;
+        return rows.slice(start, start + Number(limit)).map(({ signature, err }) => ({ signature, err }));
+      } }),
+      getTransaction: signature => ({ send: async () => {
+        reads.push(signature);
+        return rows.find(r => r.signature === signature)!.tx;
+      } }),
+    };
+    return { rpc, reads, lists, chain: historyChain(rpc) };
+  }
+
+  it.each([
+    ["buyer approval", accepted, middle, hired, LISTING],
+    ["review timeout", row("auto", byProgram(reward), job(autoAccept())), middle, hired, LISTING],
+    ["posted request", accepted, middle, row("posted", byProgram(created)), null],
+    ["inner creation instruction", accepted, middle, row("inner", [], post, true), null],
+    ["many claims", accepted, Array.from({ length: 17 }, (_, i) => row(`claim${i}`)), hired, LISTING],
+    ["cut off hire log", accepted, middle, row("cut", [`Program ${PROGRAM} invoke [1]`, "Log truncated"], hireInstruction), null],
+    ["another provider", accepted, middle, row("wrong", byProgram(created,
+      eventLine(SERVICE_LISTING_HIRED_EVENT_DISCRIMINATOR, hiredPayload(PAID_TASK, BUYER, at(7))))), null],
+  ] as const)("shares one list and three transactions for %s", async (_, end, between, start, listing) => {
+    const rows = [closed, end, ...between, start];
+    const { chain, reads, lists } = play(rows);
+    expect(await chain.findSettlementWorker!(PAID_TASK)).toBe(WORKER);
+    expect(await chain.findSettlement!(PAID_TASK, BUYER, options)).toEqual({ ...paid, listing });
+    expect(lists).toEqual([undefined]);
+    expect(reads).toEqual(["closed", end.signature, start.signature]);
+  });
+
+  it("passes strangers on either side and skips a failed oldest transaction", async () => {
+    const foreign = byProgram(hire).map(line => line.replace(PROGRAM, at(7)));
+    const wrong = { ...post, accounts: post.accounts.map(key => key === BUYER ? at(7) : key) };
+    const { chain, reads, lists } = play([row("after", byProgram(hire)), closed, accepted, ...middle, row("between"), hired,
+      row("otherBuyer", [], wrong), row("otherTask", [], { ...post, accounts: post.accounts.map(key => key === PAID_TASK ? OTHER_TASK : key) }),
+      row("before", foreign, { ...post, programAddress: at(7) }), { ...row("failed", byProgram(hire)), err: {} }]);
+    expect(await chain.findSettlementWorker!(PAID_TASK)).toBe(WORKER);
+    expect(await chain.findSettlement!(PAID_TASK, BUYER, options)).toEqual(paid);
+    expect(lists).toHaveLength(1);
+    expect(reads).toEqual(["after", "closed", "accepted", "before", "otherTask", "otherBuyer", "hired"]);
+  });
+
+  it("requires a payment for a disputed job and shares the worker scan even on refund", async () => {
+    const refund = job({ programAddress: PROGRAM, accounts: accounts(19, 4),
+      data: Uint8Array.from(getAcceptTurnDownInstructionDataEncoder().encode({ expectedDeadline: 1n })) }, 7);
+    const refunded = [closed, row("refunded", [], refund), row("rejected"), ...middle, hired];
+    const rejected = play(refunded);
+    expect(await rejected.chain.findSettlementWorker!(PAID_TASK)).toBeNull();
+    expect(await rejected.chain.findSettlement!(PAID_TASK, BUYER, options)).toBeNull();
+    expect(rejected.lists).toHaveLength(2);
+    expect(rejected.reads).toEqual(refunded.map(r => r.signature));
+    for (const approveCompletion of [false, true]) {
+      const ruling = job({ programAddress: PROGRAM, accounts: accounts(19, 4),
+        data: Uint8Array.from(getResolveRejectFrozenInstructionDataEncoder().encode({
+          approveCompletion, rationaleHash: TASK_ID, rationaleUri: "",
+        })) }, 7);
+      const rows = [closed, row("ruling", approveCompletion ? byProgram(reward) : [], ruling),
+        row("disputed"), row("rejected"), ...middle, hired];
+      const { chain, reads, lists } = play(rows);
+      expect(await chain.findSettlementWorker!(PAID_TASK)).toBeNull();
+      expect(await chain.findSettlement!(PAID_TASK, BUYER, options)).toEqual(approveCompletion ? paid : null);
+      expect(lists).toHaveLength(2);
+      expect(reads).toEqual(rows.map(r => r.signature));
+      const only = play(rows);
+      expect(await only.chain.findSettlement!(PAID_TASK, BUYER, options)).toEqual(approveCompletion ? paid : null);
+      expect(only.reads).toHaveLength(approveCompletion ? 3 : rows.length);
+    }
+  });
+
+  it("keeps the newest-first order for a full list, a cursor, a known row and a small budget", async () => {
+    const rows = [closed, accepted, ...middle, hired];
+    const names = rows.map(r => r.signature);
+    const full = play([...rows, ...Array.from({ length: 100 - rows.length }, (_, i) => ({ ...row(`failed${i}`), err: {} }))]);
+    expect(await readSettlementFacts(full.rpc, PAID_TASK, BUYER, { ...options, limit: 100 })).toEqual(paid);
+    expect(full.reads).toEqual(names);
+    const long = play([...Array.from({ length: 100 }, (_, i) => ({ ...row(`skip${i}`), err: {} })), ...rows]);
+    expect(await readSettlementFacts(long.rpc, PAID_TASK, BUYER, options)).toEqual(paid);
+    expect(long.lists).toEqual([undefined, "skip99"]);
+    expect(long.reads).toEqual(names);
+    const resumed = play([row("prior"), ...rows]);
+    expect(await readSettlementFacts(resumed.rpc, PAID_TASK, BUYER, options, { before: "prior" as Signature })).toEqual(paid);
+    expect(resumed.reads).toEqual(names);
+    const known = play(rows);
+    expect(await readSettlementFacts(known.rpc, PAID_TASK, BUYER, options, { known: "claimed" })).toEqual(paid);
+    expect(known.reads).toEqual(names.filter(n => n !== "claimed"));
+    const limited = play(rows);
+    const look: HistoryLook = {};
+    expect(await readSettlementFacts(limited.rpc, PAID_TASK, BUYER, { ...options, limit: 3 }, look)).toEqual({ ...paid, listing: null });
+    expect([limited.reads, look.before]).toEqual([names.slice(0, 3), "submitted"]);
+    const split = play([...Array.from({ length: 20 }, (_, i) => row(`later${i}`)), ...rows]);
+    await expect(split.chain.findSettlement!(PAID_TASK, BUYER, options)).rejects.toBeInstanceOf(HistoryGoesOn);
+    expect(split.reads).toHaveLength(20);
+    expect(await split.chain.findSettlement!(PAID_TASK, BUYER, options)).toEqual(paid);
+    expect(split.reads.slice(20)).toEqual(names);
+    const fresh = play(rows);
+    expect(await readSettlementFacts(fresh.rpc, PAID_TASK, BUYER, { ...options, limit: rows.length })).toEqual(paid);
+    expect(fresh.reads).toEqual(["closed", "accepted", "hired"]);
+  });
+});
 
 describe("what a settlement paid (revision 9)", () => {
   it.each([undefined, USDC])("only marks matching token credits on a settlement with mint %s", async mint => {

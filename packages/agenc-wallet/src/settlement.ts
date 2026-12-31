@@ -122,7 +122,7 @@ export function settlementIn(value: unknown, task: Address, signature: string, i
   return settlementDetailsIn(value, task, signature, includeFrozen)?.settlement ?? null;
 }
 
-function settlementDetailsIn(value: unknown, task: Address, signature: string, includeFrozen: boolean) {
+function successfulInstructions(value: unknown, signature: string) {
   const answer = record(value);
   const meta = record(answer?.meta);
   if (meta === null || meta.err !== null) return null;
@@ -137,7 +137,11 @@ function settlementDetailsIn(value: unknown, task: Address, signature: string, i
         return Array.isArray(list) ? list : [];
       })
     : [];
-  for (const raw of [...outer, ...inner]) {
+  return [...outer, ...inner];
+}
+
+function settlementDetailsIn(value: unknown, task: Address, signature: string, includeFrozen: boolean) {
+  for (const raw of successfulInstructions(value, signature) ?? []) {
     const instruction = sentInstruction(raw);
     if (instruction === null) continue;
     const settled = settlementDetailsOf(instruction, includeFrozen);
@@ -344,12 +348,44 @@ export function hiredListingFromLogs(
   creator: Address,
   worker: Address,
 ): Address | null {
-  for (const event of parseAgencCoordinationEvents(logs)) {
+  return hiredListing(parseAgencCoordinationEvents(logs), task, creator, worker);
+}
+
+type Events = ReturnType<typeof parseAgencCoordinationEvents>;
+
+function hiredListing(events: Events, task: Address, creator: Address, worker: Address): Address | null {
+  for (const event of events) {
     if (event.eventName !== "ServiceListingHired") continue;
     const hire = event.data;
     if (hire.task === task && hire.buyer === creator && hire.providerAgent === worker) return hire.listing;
   }
   return null;
+}
+
+// A close leaves a marker at this address, so there is only one creation.
+// Hires also emit TaskCreated. Check the entire log for the hire first.
+async function createdHere(value: unknown, signature: string, events: Events, task: Address, creator: Address) {
+  const instructions = successfulInstructions(value, signature);
+  if (!instructions) return false;
+  for (const event of events) {
+    if ((event.eventName === "TaskCreated" || event.eventName === "DependentTaskCreated") &&
+        event.data.creator === creator && (await findTaskPda(event.data))[0] === task) return true;
+  }
+  // The log can end before either event. The instruction proves creation,
+  // but only the hire event above can name the listing.
+  for (const raw of instructions) {
+    const ix = sentInstruction(raw);
+    const parsed = ix && parsedMarketInstruction(ix);
+    switch (parsed?.instructionType) {
+      case AgencCoordinationInstruction.CreateTask:
+      case AgencCoordinationInstruction.CreateTaskHumanless:
+      case AgencCoordinationInstruction.CreateDependentTask:
+      case AgencCoordinationInstruction.HireFromListing:
+      case AgencCoordinationInstruction.HireFromListingHumanless:
+        if (parsed.accounts.task.address === task && parsed.accounts.creator.address === creator) return true;
+    }
+  }
+  return false;
 }
 
 function logsOf(value: unknown): string[] | null {
@@ -401,14 +437,16 @@ const ENDED_MARGIN_SECS = 60;
  * address in a transaction, so what is looked for can lie deep. Rows from after the job's end are passed over unread, one
  * look reads `most` transactions at most, and `look` keeps the place for the next one. Null when this look did not find
  * it. The whole history is read when `look.before` is gone then.
+ * Only a fresh list that fits in one look can switch to its oldest unread row.
  */
 export async function lookThrough<T>(
   rpc: SettlementHistoryRpc,
   task: Address,
   most: number,
-  read: (transaction: unknown, signature: string) => Promise<T | null> | T | null,
+  read: (transaction: unknown, signature: string, fromOldest: boolean) => Promise<T | null> | T | null,
   look: HistoryLook = {},
   commitment: "confirmed" | "finalized" = "confirmed",
+  oldestFirst?: () => boolean,
 ): Promise<T | null> {
   let reads = 0;
   let ended: number | null | undefined;
@@ -417,13 +455,16 @@ export async function lookThrough<T>(
     const list = () => rpc.getSignaturesForAddress(task, { limit: HISTORY_ROWS, commitment, ...(before && { before }) }).send();
     const { rows, keep } = before ? { rows: await list(), keep() {} } : await newestRows(rpc, task, commitment, list);
     if (ended === undefined && rows.length > most) ended = await look.endedBy?.() ?? null;
-    for (const { signature, err, blockTime } of rows) {
+    const whole = page === 0 && !before && !look.known && rows.length < HISTORY_ROWS && rows.length <= most;
+    for (let newest = 0, oldest = rows.length - 1; newest <= oldest;) {
+      const fromOldest = whole && oldestFirst?.() === true;
+      const { signature, err, blockTime } = rows[fromOldest ? oldest-- : newest++]!;
       if (typeof signature !== "string") continue;
       const later = ended != null && blockTime != null && Number(blockTime) > ended + ENDED_MARGIN_SECS;
       if (err === null && !later && signature !== look.known) {
         if (reads === most) return null;
         reads += 1;
-        const found = await read(await readTransaction(rpc, signature, commitment), signature);
+        const found = await read(await readTransaction(rpc, signature, commitment), signature, fromOldest);
         if (found !== null) {
           keep();
           delete look.before;
@@ -455,17 +496,19 @@ export async function readSettlementFacts(
   look?: HistoryLook,
 ): Promise<SettlementFacts | null> {
   let facts: SettlementFacts | null = null;
-  const whole = await lookThrough(rpc, task, options.limit ?? SETTLEMENT_HISTORY_LIMIT, async (transaction, signature) => {
+  const whole = await lookThrough(rpc, task, options.limit ?? SETTLEMENT_HISTORY_LIMIT, async (transaction, signature, fromOldest) => {
     if (facts === null) {
       facts = await settlementFactsIn(transaction, task, signature, creator, options.includeFrozen);
       // Newest first: what was read before the settlement came after it.
       return options.listing === true ? null : facts;
     }
     // The hire came before the settlement: its event names the service.
-    const logs = logsOf(transaction);
-    const listing = logs === null ? null : hiredListingFromLogs(logs, task, creator, facts.worker);
-    return listing === null ? null : { ...facts, listing };
-  }, look);
+    const events = parseAgencCoordinationEvents(logsOf(transaction) ?? []);
+    const listing = hiredListing(events, task, creator, facts.worker);
+    if (listing !== null) return { ...facts, listing };
+    if (fromOldest && await createdHere(transaction, signature, events, task, creator)) return facts;
+    return null;
+  }, look, "confirmed", () => facts !== null);
   return whole ?? facts;
 }
 
