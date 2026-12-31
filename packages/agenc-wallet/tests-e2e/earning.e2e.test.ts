@@ -3,7 +3,7 @@ import { setEarnWithApproval } from "./harness.js";
 // hears when an earned job is paid and what it was called; a buyer who goes
 // quiet still pays; two jobs paid while the agent was not looking are both
 // counted; and a job whose work keeps failing stops and says why.
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -74,8 +74,15 @@ describe("earning on practice money", () => {
     });
     let pid = 0;
     try {
-      await eventually(async () => existsSync(pidFile), 30_000);
-      pid = Number(readFileSync(pidFile, "utf8"));
+      pid = await eventually(async () => {
+        try {
+          const value = Number(readFileSync(pidFile, "utf8"));
+          return Number.isSafeInteger(value) && value > 0 ? value : null;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+          throw error;
+        }
+      }, 30_000);
       expect(alive(pid)).toBe(true);
       const closing = Date.now();
       const closed = await Promise.race([

@@ -1,4 +1,5 @@
 // publishReviewBytes: upload first, then a short bounded read-back (0.1.30).
+import { setTimeout as pause } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobSpecError, JobSpecUnreachableError } from "@tetsuo-ai/agenc-worker";
 import { publishReviewFiles } from "../src/review.js";
@@ -45,7 +46,7 @@ describe("publishReviewBytes", () => {
   });
 
   it("passes when the store answers 404 twice and then the bytes", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const f = fake([null, null, bytes], ok);
     const run = post(f);
     await vi.advanceTimersByTimeAsync(1500);
@@ -54,7 +55,7 @@ describe("publishReviewBytes", () => {
   });
 
   it("without the store's confirmation fails with the same error when the file is never served", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const f = fake([null], ok);
     const caught = post(f).catch((error: unknown) => error as Error);
     await vi.advanceTimersByTimeAsync(10_000);
@@ -64,7 +65,7 @@ describe("publishReviewBytes", () => {
   });
 
   it("goes on, in under 10 s and with one log line, when the store confirmed and keeps a cached 404", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const f = fake([null], confirmed);
     const lines: string[] = [];
     const run = post(f, line => lines.push(line));
@@ -103,14 +104,14 @@ describe("publishReviewBytes", () => {
   });
 });
 
-/** Advance fake time in steps until the promise settles; its steps may need real turns (signing) between timers. */
+/** Only the store and retry waits use timers. Leave the clock still while the signer works. */
 async function drive<T>(promise: Promise<T>): Promise<T> {
   let done = false;
   const tracked = promise.finally(() => { done = true; });
   tracked.catch(() => {});
   for (let i = 0; i < 5000 && !done; i += 1) {
-    await vi.advanceTimersByTimeAsync(10);
-    await new Promise(resolve => setImmediate(resolve));
+    await pause(2);
+    if (!done && vi.getTimerCount()) await vi.advanceTimersToNextTimerAsync();
   }
   return tracked;
 }
@@ -139,7 +140,7 @@ describe("the hosted upload route's answer", () => {
     return { services, signer, reads, posts };
   }
   const good = (digest: string) => ({ uri: `${BASE}/artifacts/${digest}`, sha256: digest, bytes: bytes.length, pointer: "x" });
-  const fake = () => vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+  const fake = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const fail = async (run: Promise<unknown>) => ((await run.catch((error: unknown) => error)) as Error).message;
 
   it("is proof: a cached 404 afterwards does not stop the decision, and no minutes of waiting", async () => {
@@ -235,7 +236,7 @@ describe("a slow link, one budget for the decision (round 4)", () => {
 
   /** Every upload takes `uploadMs` and is confirmed; each good read takes `readMs`. `cached` hashes answer a 404. */
   async function slow(opts: { uploadMs: number; readMs: number; cached?: Set<string>; hang?: boolean }) {
-    vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const signer = await generateKeyPairSigner();
     const stored = new Map<string, Uint8Array>();
     const services = createHostedServices({

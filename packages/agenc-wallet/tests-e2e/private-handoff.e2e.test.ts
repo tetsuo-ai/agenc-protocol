@@ -1,7 +1,7 @@
 import { deliveryChunkAck, jobExchangeChatSchema } from "../src/client/job-exchange.js";
 import { handleJobExchange } from "../src/job-exchange-rpc.js";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -121,7 +121,9 @@ it.each([["post", false, ""], ["hire", false, ""], ["post", true, ""], ["hire", 
     bytes: outputBytes.length, sha256: digest(outputBytes), base64: outputBytes.toString("base64") }] };
   const sealed = await protectOutput(workerExchange, output, buyerKey);
   await relay.put(workerExchange, sealed.packet);
-  writeFileSync(pointerFile, sealed.pointer);
+  // The other process starts reading as soon as the name appears.
+  writeFileSync(pointerFile + ".new", sealed.pointer);
+  renameSync(pointerFile + ".new", pointerFile);
   const delivered = await eventually(async () => { const d = await wallet.getJob(job.id, true); return d.status === "delivered" ? d : null; });
   expect(delivered.result?.text).toBe(sealed.pointer);
   if (paid) {

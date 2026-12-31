@@ -326,7 +326,7 @@ it.each([false, true])("sees a new delivery during a hold before a slow tick (tr
   let paused = false, batches = 0;
   world = await startWorld({ config: { now: () => Date.now() }, chain: base => ({ ...base,
     get rpcPaused() { return paused; },
-    async readRawAccounts(keys) { batches++; return base.readRawAccounts(keys); },
+    async readRawAccounts(keys) { batches++; await new Promise<void>(resolve => realTimeout(resolve, 50)); return base.readRawAccounts(keys); },
   }) });
   const w = world;
   const job = await postedAndDelivered(w, 600, false, true);
@@ -351,7 +351,11 @@ it.each([false, true])("sees a new delivery during a hold before a slow tick (tr
     paused = false;
     await advanceBoth(w, 5_000);
   }
-  // This read joins any check already running and cannot send a change request.
+  // getJob can take the job lock away from a batch still reading the claim.
+  // Leave both clocks here and watch the chain until the scheduled check acts.
+  for (let i = 0; i < 500 && await waiting(w, job.task as Address, job.workerAgent); i++)
+    await new Promise<void>(resolve => realTimeout(resolve, 10));
+  expect(batches).toBeGreaterThan(0);
   expect((await w.wallet.getJob(job.id, false)).status).toBe("changes_requested");
   expect(await waiting(w, job.task as Address, job.workerAgent)).toBe(false);
 }, 120_000);

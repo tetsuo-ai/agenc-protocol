@@ -1,12 +1,11 @@
 // Execute a full simulated day of the real wallet and worker, with local
 // program accounts only. Five units per scan, one per ordinary RPC read.
 import { writeFileSync } from "node:fs";
+import { setTimeout as pause } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import type { Chain } from "../src/chain.js";
 import { eventually, setEarnWithApproval, setOfferWithApproval, startWorld } from "./harness.js";
 import { ask, chainThrough, refusingConnection, transportThrough } from "./rpc-standin.js";
-
-const realSetImmediate = globalThis.setImmediate;
 
 const executor = {
   argv: [process.execPath, "-e", "process.stdout.write('done')", "{prompt}"],
@@ -41,7 +40,7 @@ describe("idle selling budget", () => {
       const pass = async (minutes: number) => {
         for (let minute = 0; minute < minutes; minute++) {
           await vi.advanceTimersByTimeAsync(60_000);
-          await new Promise<void>(resolve => realSetImmediate(resolve));
+          await pause(2);
         }
       };
       const live = async () => (await world.wallet.overview()).agents[0]?.earn.offer?.status === "live";
@@ -109,7 +108,7 @@ describe("idle selling budget", () => {
         await vi.advanceTimersByTimeAsync(60_000);
         // Let native PDA hashing finish between simulated minutes, as it
         // would in production. Do not race a whole day past pending I/O.
-        await new Promise<void>((resolve) => realSetImmediate(resolve));
+        await pause(2);
       }
       const scans = calls.scan ?? 0;
       const otherReads = Object.entries(calls).filter(([key]) => key !== "scan").reduce((sum, [, value]) => sum + value, 0);
