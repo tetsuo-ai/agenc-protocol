@@ -769,6 +769,7 @@ it("after opening the form, prices a hire and post in one round", async () => {
   const net = networkClock();
   const { wallet, hire, listing, providerAgent } = await market(undefined, net);
   await wallet.prepareHire(listing, "1", providerAgent);
+  await net.quiet();
   expect((await net.quote("Hire quote", () => hire("USDC"))).price.units).toBe("2000000");
   expect((await net.quote("Post quote", () => wallet.quotePost({ request: "Salt report", reward: parseUsdc("1")! }))).approval).toBeTruthy();
 });

@@ -3,13 +3,14 @@ import { expect } from "vitest";
 // Delay only the wire. The VM runs the signed bytes, including preflight.
 // Status visibility is independent of the HTTP reply.
 export function networkClock() {
-  let start = 0;
+  let start = 0, last = 0;
   const sent = new Map<string, number>();
   const confirmed = new Set<string>();
   const calls: { method: string; at: number }[] = [];
   return {
     confirmed,
     async request(method: string) {
+      last = Date.now();
       if (!start) return;
       calls.push({ method, at: Date.now() - start });
       await new Promise(resolve => setTimeout(resolve, method === "attest" ? 450 : 150));
@@ -23,6 +24,10 @@ export function networkClock() {
           if (Date.now() - (sent.get(key) ?? 0) < 1300) value[i] = null;
           else if (value[i] && sent.has(key)) confirmed.add(key);
       }
+    },
+    /** A seller's record may still be coming in behind the open form. It is no part of a quote. */
+    async quiet() {
+      do await new Promise(resolve => setTimeout(resolve, 50)); while (Date.now() - last < 50);
     },
     async quote<T>(name: string, work: () => Promise<T>) {
       calls.length = 0;
