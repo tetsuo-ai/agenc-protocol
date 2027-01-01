@@ -8,13 +8,14 @@ const earning = { executor: { argv: [process.execPath,"-e","process.stdout.write
   mode: "sandboxed" as const, envAllowlist: [], timeoutMs: 30000 }, pollIntervalMs: 600000 };
 
 it("rejects held briefs and offers before uploads, approval, funding or publication", async () => {
-  let uploads = 0, sends = 0, checks = 0;
+  let uploads = 0, sends = 0, checks = 0, rules = true;
   world = await startWorld({
     earn: earning,
     transport: base => ({ ...base, async sendAndConfirm(tx, guard) {
       sends++; return base.sendAndConfirm(tx, guard);
     }}),
     services: base => ({ ...base,
+      sameScannerRules: async () => rules,
       async publishJobSpec(input) { uploads++; return base.publishJobSpec(input); },
       async publishListing(input) { uploads++; return base.publishListing(input); },
       async attestTask(input) { checks++; return base.attestTask(input); },
@@ -32,11 +33,15 @@ it("rejects held briefs and offers before uploads, approval, funding or publicat
     for (const quote of [await wallet.quotePost(job), await wallet.hire({agentId:agent.id, listing, request}, true)]) {
       await expect(wallet.decideApproval(quote.approval!.id, true)).rejects.toThrow("Nothing was spent.");
     }
-    const quotes = [
-      await wallet.post({...job, agentId:agent.id}),
-      await wallet.hire({agentId:agent.id, listing, request}),
-    ];
-    for (const quote of quotes) {
+    // An agent hears it before its card. Nobody is asked about words that Market will not take.
+    const refused = {code:"NOT_ALLOWED", message:expect.stringContaining("Nothing was spent.")};
+    rules = true;
+    await expect(wallet.post({...job, agentId:agent.id})).rejects.toMatchObject(refused);
+    await expect(wallet.hire({agentId:agent.id, listing, request})).rejects.toMatchObject(refused);
+    expect((await wallet.overview()).pendingApprovals).toBe(0);
+    // With another version of the rules the card comes, and the answer is given at the confirming press.
+    rules = false;
+    for (const quote of [await wallet.post({...job, agentId:agent.id}), await wallet.hire({agentId:agent.id, listing, request})]) {
       expect(quote.approval).toBeTruthy();
       await expect(wallet.decideApproval(quote.approval!.id, true)).resolves.toMatchObject(held);
     }

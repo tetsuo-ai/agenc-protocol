@@ -13,10 +13,14 @@ it.each(["refused", "deferred"])("keeps a %s job and its queued neighbour throug
   let attempts = 0;
   const { wallet, sandbox } = await startWorld({
     config: { polls },
-    chain: base => ({ ...base, readAccount: async key => {
-      if (tasks.has(key)) reads.push(key);
-      return base.readAccount(key);
-    } }),
+    chain: base => {
+      // A job is read alone, or in one batch with its order and its text.
+      const see = (keys: readonly string[]) => { for (const key of keys) if (tasks.has(key)) reads.push(key); };
+      return { ...base,
+        readAccount: async key => { see([key]); return base.readAccount(key); },
+        readRawAccounts: async (keys, slot) => { see(keys); return base.readRawAccounts(keys, slot); },
+      };
+    },
     earn: {
       executor: { argv: [process.execPath, "-e", "process.exit(1)", "{prompt}"],
         mode: "sandboxed", envAllowlist: [], timeoutMs: 30_000 },
